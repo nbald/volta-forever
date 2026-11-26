@@ -364,8 +364,8 @@ with the next instruction waiting, and the distances between the steps and after
 - The three bits above the wait mask name a batch (NVIDIA's tables `TABLES_opex_*`) or, with a
   stall that ends a group in an instruction whose operands can bear them, they are marks of
   register reuse. They are a combination that the table has; an instruction of the program (kept
-  as it is, on ordinary registers, or a load without its cache hint) names the batch of the
-  original, and what the translation adds names none. What a batch does is not documented: the
+  as it is, on ordinary registers, a load without its cache hint, or a load rebuilt with its
+  zero-fill predicate) names the batch of the original, and what the translation adds names none. What a batch does is not documented: the
   descriptions give names only (NOP, BATCH_START, BATCH_START_TILE, REQ_BAR, BATCH_END,
   BARRIER_EXEMPT). The rule rests on NVIDIA's code. ptxas names none anywhere, for sm_70 as for
   sm_75. NVIDIA's own matrix products name BARRIER_EXEMPT on LDG, STG and BRA, on both
@@ -376,8 +376,10 @@ with the next instruction waiting, and the distances between the steps and after
   cleared. (Until 2026-11-26 a load without its cache hint was taken for something added: 11,270
   objections in 14 cubins of cuBLASLt 13 when a pull request made their `turing_sgemm`
   translatable, to the BARRIER_EXEMPT that `volta_sgemm` has on the same loads; and the translator
-  dropped the batch of such a load where it made it say when it had read a borrowed register. The
-  control `rebatched` is for this.)
+  dropped the batch of such a load where it made it say when it had read a borrowed register. A
+  zero-fill load was taken for something added until 2026-11-30: 2,232 objections to the batch 5
+  that ptxas keeps on the loads of the cuBLAS 13.5 half GEMM. The control `rebatched` is for
+  this.)
 - A predicate given back from a register of the translation comes nine cycles or more after the
   instructions before it, in straight-line code, that read that predicate.
 - An instruction of the original whose scheduling field is 0, DRAIN (nothing issues after it
@@ -623,7 +625,7 @@ control was written for: a fault often breaks more than one rule.)
 | `unlisted` | The translation as it is, and a map that leaves out one instruction of each function (what the map does not have, the check did not look at) | default: 38 of 38 |
 | `swapped` | Two instructions of the result that follow each other are exchanged, and the map says so: each is what the map says, in another order | default: 38 of 38 |
 | `batched` | An instruction with marks of register reuse that gets a stall which does not end its group keeps the marks, which then name a batch (as until 2026-11-17) | default: 1 of 1 |
-| `rebatched` | A load without its cache hint names another batch than the load: none where it names one (as the translator gave it where it made the load say when it had read, until 2026-11-26), BARRIER_EXEMPT where it names none | default: 10 of 10 |
+| `rebatched` | A load the translation rebuilt (without its cache hint, or zero-filling) names another batch than the load: none where it names one (as the translator gave it where it made the load say when it had read, until 2026-11-26), BARRIER_EXEMPT where it names none | default: 11 of 11 |
 | `unmoved` | The relocations on code stay at the offsets they had, where other instructions are now (as until 2026-11-17; cuFFT has such kernels) | default: 1 of 1 |
 | `named` | The first relocation on code is made to name the function it is on, and the function is translated all the same: the place it names would have moved | default: 1 of 1 |
 | `unguarded` | The loads that stand for a matrix load under a guard have no guard | default: 6 of 6; `=8`: 3 of 3 |
@@ -780,6 +782,13 @@ control was written for: a fault often breaks more than one rule.)
 | `lepc_second_predicate` | A return is conditional by its guard only (as at 8e6fce7): `k_lepc.second-predicate` | default: 1 of 1 |
 | `lepc_guarded` | A `LEPC` under a guard is taken as the call's return address (as at 8e6fce7): `k_lepc.guarded-lepc` | default: 1 of 1 |
 | `lepc_beside_call` | A `LEPC` before a direct call that is not a pair is let be, and the call is translated as an ordinary one (as until 8e6fce7): `k_lepc.beside-call`, which stores the `LEPC`'s number | default: 3 of 3 |
+
+**Turing's zero-fill loads and packed conversions (2)**
+
+| Control | What is made wrong | Objected to (cubins objected to, of those it changes) |
+|---|---|---|
+| `f2fp_without_pack` | The packed f32-to-f16 conversion without the `PRMT` that packs the halves (the high half is converted and never read): `k_half.sm75.cubin` | default: 1 of 1 |
+| `ldg_missing_zeros` | A zero-filled load without the `MOV`s of `RZ` into its destinations under the complement of its predicate: what is out of range is loaded, `k_half.sm75.cubin` | default: 1 of 1 |
 
 **What changes nothing.** `boardless` and `unmasked` each need a predicate that the translation
 saves right after an instruction that writes it in a particular way (on a scoreboard; by an
@@ -1010,8 +1019,9 @@ Everything in this section ran on a V100 through the layer as it is built from t
 
 ### Translated kernels against native builds
 
-`tests/gpu/run.sh` compiles each source of `tests/kernels/translate/` (but `k_lepc.cu`, whose
-cubins are made for the host only, and `k_fence.cu`, below) for sm_70 with CUDA 12.9.2 and for sm_75 with CUDA 13.5.0. A test program loads both; the sm_75 cubin goes through the
+`tests/gpu/run.sh` compiles each source of `tests/kernels/translate/` (but `k_lepc.cu` and
+`k_half.ptx`, whose cubins are made for the host only, and `k_fence.cu`, below) for sm_70 with
+CUDA 12.9.2 and for sm_75 with CUDA 13.5.0. A test program loads both; the sm_75 cubin goes through the
 layer, and each kernel must give what the sm_70 build gives on the same inputs. The native build
 is compared with itself first: a kernel whose result depends on the order of its threads would
 fail there, and would prove nothing.
