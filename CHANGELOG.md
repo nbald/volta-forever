@@ -1,5 +1,26 @@
 # Changes
 
+## Unreleased
+
+### Fixed
+
+- The CUDA 13.5 cuBLAS half GEMM runs on a V100 without the CUDA 12.9 forwarder: the kernel
+  cuBLAS selects (`turing_fp16_s1688gemm_fp16_128x256_ldg8_relu_f2f_stages_32x1_nn`) translates
+  and runs, and all 65,536 outputs of the probe's 256×256 GEMM are the CPU reference's
+  (`tests/gpu/run.sh`, `runtime-13.5-ptx`); an RTX 3060 run of the same probe, natively, gives
+  the same. Turing's zero-fill loads (`Pnz`) become a load under the predicate and `RZ` moves
+  under its complement; `F2FP.PACK_AB` (two f32 to two f16 in one register, which the sm_75
+  description has and NVIDIA's disassembler prints for SM80 only) becomes two `F2F.F16.F32` and
+  a `PRMT`; the sm_75 cache/scope table of a rebuilt load is sm_70's, and the load keeps the batch
+  it names. A kernel entered from outside may use the registers above the ones it names when
+  level 3 would otherwise refuse it, and a kernel that does not use R1 gets its frame from the
+  top of the thread's local memory. The independent validator learned the F2FP and zero-fill
+  sequences, that a rebuilt zero-fill load is the program's own instruction (it keeps the batch
+  it names), and that `BRA.U`'s `cond=1` is the uniform modifier, not a condition; a checked-in
+  `k_half.sm75.cubin` makes the F2FP and zero-fill controls live. Six `turing_fp16_s1688gemm`
+  128x128 variants and the image's CUTLASS GELU kernels (for `MUFU`) are still refused
+  (`LIMITS.md`, "Kernels refused").
+
 ## 0.1.7 (2026-12-01)
 
 ### Fixed
