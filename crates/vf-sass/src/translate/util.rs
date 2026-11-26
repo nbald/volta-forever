@@ -155,12 +155,15 @@ pub(super) fn late(class_name: &str, word: u128, i: usize, what: &'static str) -
 }
 
 /// `word`, of sm_70 class `class_name` and of kind `what`, without its marks of register reuse.
-/// In an instruction of the program (kept as it is, on ordinary registers, or a load without its
-/// cache hint) the three bits are marks only when its operands can bear them and its stall ends a
-/// group (`with_stall`); otherwise they name a batch, which is no hint and stays. What the
-/// translation adds names no batch.
+/// In an instruction of the program (kept as it is, on ordinary registers, a load without its
+/// cache hint, or a load rebuilt with its zero-fill predicate) the three bits are marks only when
+/// its operands can bear them and its stall ends a group (`with_stall`); otherwise they name a
+/// batch, which is no hint and stays. What the translation adds names no batch.
 pub(super) fn unmarked(class_name: &str, word: u128, what: &str) -> u128 {
-    if matches!(what, "same" | "ordinary registers" | "without its cache hint") {
+    if matches!(
+        what,
+        "same" | "ordinary registers" | "without its cache hint" | "zero fill: load where the predicate holds"
+    ) {
         let classes = &crate::generated::classes::VF_CLASSES;
         let bears_marks = classes.iter().find(|class| class.0 == class_name).is_some_and(|class| {
             crate::generated::classes::VF_OPERANDS[class.10 as usize..(class.10 + class.11) as usize]

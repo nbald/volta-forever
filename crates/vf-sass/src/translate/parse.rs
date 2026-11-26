@@ -208,7 +208,16 @@ pub(super) fn parse_function(
     // once when the function is entered, and compute into registers of their own. With a
     // product, four values made of the lane are computed there too (`kept`), and four
     // registers keep the elements of B that the last product gathered.
-    let scratch_need = if needs_lane { MATRIX_SCRATCH } else { 0 };
+    // Turing's F2FP converts its high half in a register of its own (the pool's first one when
+    // the function has a pool), which is placed with the scratch registers.
+    let needs_f2fp_temp = src.iter().any(|d| d.name == "f2fp__RRR" && d.op_or(OP_RA, 255) != 255);
+    let scratch_need = if needs_lane {
+        MATRIX_SCRATCH
+    } else if needs_f2fp_temp && !needs_pool {
+        1
+    } else {
+        0
+    };
 
     Ok(FuncData {
         name: name.to_string(),
