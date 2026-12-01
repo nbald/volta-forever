@@ -265,6 +265,7 @@ pub(super) type Placement = (
     HashMap<u32, u32>,          // rows_at
     HashMap<&'static str, u32>, // kept_rows
     HashMap<u32, u32>,          // hold_at
+    Option<u32>,                // base_at (a persistent frame base for a top-addressed frame)
 );
 
 #[allow(clippy::too_many_arguments)]
@@ -280,6 +281,7 @@ pub(super) fn placement(
     rows: Option<&std::collections::BTreeMap<u32, u32>>,
     row_kept: &[&'static str],
     held: &[u32],
+    frame_base: bool,
 ) -> Result<Placement, Refused> {
     if pairs.iter().any(|u| pairs.contains(&(u + 1))) {
         return Err(Refused("uniform registers in pairs that overlap".into()));
@@ -369,6 +371,14 @@ pub(super) fn placement(
             free += count;
         }
     }
+    // A register kept for a top-addressed frame's base (`c[0x0][0x28]`) through the function.
+    let base_at = if frame_base {
+        let at = free;
+        free += 1;
+        Some(at)
+    } else {
+        None
+    };
     if free > 253 {
         // The register count is two more than the registers used, and has eight bits.
         return Err(Refused("more registers than there are".into()));
@@ -385,5 +395,6 @@ pub(super) fn placement(
         rows_at,
         kept_rows,
         hold_at,
+        base_at,
     ))
 }

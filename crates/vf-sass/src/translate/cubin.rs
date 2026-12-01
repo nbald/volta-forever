@@ -539,6 +539,7 @@ pub(super) fn translate_with_threads(
                             None,
                             &[],
                             &[],
+                            false,
                         )?;
                         let slot = gslots[0];
                         let si = indices[0];
@@ -619,6 +620,7 @@ pub(super) fn translate_with_threads(
                         if rows.is_empty() { None } else { Some(&rows) },
                         &row_kept,
                         &held_preds,
+                        false,
                     )?;
                     let (
                         mut place,
@@ -632,6 +634,7 @@ pub(super) fn translate_with_threads(
                         rows_at_base,
                         kept_rows_base,
                         hold_at,
+                        _base_at,
                     ) = placed;
                     for (&u, &r) in &homes {
                         place.insert(u, r);

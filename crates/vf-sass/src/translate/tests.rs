@@ -44,8 +44,21 @@ fn a_batch_does_not_become_marks_of_reuse() {
 #[test]
 fn a_product_has_seventeen_registers() {
     for base in [10u32, 11] {
-        let (_, _, _, lane, kept, gathered, scratch, free, _, _, _) =
-            placement(base, &[], &[], false, 0, true, MATRIX_SCRATCH, true, None, &[], &[]).unwrap();
+        let (_, _, _, lane, kept, gathered, scratch, free, _, _, _, _) = placement(
+            base,
+            &[],
+            &[],
+            false,
+            0,
+            true,
+            MATRIX_SCRATCH,
+            true,
+            None,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
         let (lane, kept, gathered, scratch) = (lane.unwrap(), kept.unwrap(), gathered.unwrap(), scratch.unwrap());
         assert_eq!(free - base, 1 + KEPT + GATHERED + MATRIX_SCRATCH);
         assert!(gathered % 2 == 0 && scratch % 2 == 0);
@@ -299,13 +312,67 @@ fn an_errbar_keeps_its_drain() {
     );
 }
 
+/// A top-addressed frame that may make room keeps one register for the frame's base
+/// (`c[0x0][0x28]`) after everything else the translation places.
+#[test]
+fn a_top_frame_base_is_reserved_after_placement() {
+    for base in [10u32, 11] {
+        let without = placement(
+            base,
+            &[],
+            &[],
+            false,
+            0,
+            true,
+            MATRIX_SCRATCH,
+            false,
+            None,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let with = placement(
+            base,
+            &[],
+            &[],
+            false,
+            0,
+            true,
+            MATRIX_SCRATCH,
+            false,
+            None,
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+        assert_eq!(with.11, Some(without.7), "the base is the first register left free");
+        assert_eq!(with.7, without.7 + 1, "and it is kept");
+        assert_eq!(without.11, None);
+    }
+}
+
 /// A function with matrix loads and no product has the lane and the eight registers to
 /// compute into, and nothing kept.
 #[test]
 fn loads_alone_keep_nothing() {
     for base in [10u32, 11] {
-        let (_, _, _, lane, kept, gathered, scratch, free, _, _, _) =
-            placement(base, &[], &[], false, 0, true, MATRIX_SCRATCH, false, None, &[], &[]).unwrap();
+        let (_, _, _, lane, kept, gathered, scratch, free, _, _, _, _) = placement(
+            base,
+            &[],
+            &[],
+            false,
+            0,
+            true,
+            MATRIX_SCRATCH,
+            false,
+            None,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
         assert_eq!(free - base, 1 + MATRIX_SCRATCH);
         assert!(lane.is_some() && kept.is_none() && gathered.is_none() && scratch.unwrap() % 2 == 0);
     }
