@@ -79,6 +79,8 @@ pub(super) struct Ctx<'a> {
     pub(super) mem_regs: HashMap<u32, u32>,
     /// Level 3: the register holding the top of the frame at this instruction.
     pub(super) base_reg: Option<u32>,
+    /// The register kept for the base of a top-addressed frame (`c[0x0][0x28]`), or None.
+    pub(super) frame_base: Option<u32>,
     /// Room made: {instruction index: vec of registers spilled at that instruction}.
     pub(super) spilled: HashMap<usize, Vec<u32>>,
     /// The index in the items list of the R1 lowering instruction (for rewriting its immediate
@@ -179,12 +181,19 @@ impl Ctx<'_> {
         let i = self.at;
         let d = &self.src[i];
         let borrow = self.borrow.as_ref()?;
-        if i == 0 || !self.entry_sets_r1 || borrow.depth[i].is_none() {
+        if i == 0 {
             return None;
         }
-        // Not at an instruction that moves the stack pointer: what is put away before it
-        // would be looked for elsewhere after it.
-        if d.writes.iter().any(|&(l, r)| l == LETTER_R && r == 1) {
+        if borrow.from_r1 {
+            if !self.entry_sets_r1 || borrow.depth[i].is_none() {
+                return None;
+            }
+            // Not at an instruction that moves the stack pointer: what is put away before it
+            // would be looked for elsewhere after it.
+            if d.writes.iter().any(|&(l, r)| l == LETTER_R && r == 1) {
+                return None;
+            }
+        } else if self.frame_base.is_none() {
             return None;
         }
         // The instruction must always go on to the next one and not be a branch or call.
@@ -279,7 +288,12 @@ impl Ctx<'_> {
             let offset = (depth + 4 * slot_word as i32) as u32;
             Ok((1, offset))
         } else {
-            let top = self.frame_top(i, items)?;
+            // A top-addressed frame with room to make keeps a base register loaded at entry;
+            // otherwise the top is loaded at this instruction.
+            let top = match self.frame_base {
+                Some(base) => base,
+                None => self.frame_top(i, items)?,
+            };
             let borrow = self.borrow.as_ref().unwrap();
             let offset = (4 * slot_word).wrapping_sub(borrow.frame_bytes) & 0xFFFFFF;
             Ok((top, offset))

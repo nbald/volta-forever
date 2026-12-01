@@ -23,6 +23,9 @@ use super::{
 
 const PARALLEL_CODE_BYTES: usize = 64 * 1024;
 
+/// The words a top-addressed frame keeps for the registers room-making may put away at once.
+const TOP_FRAME_ROOM: u32 = 16;
+
 /// Translate an sm_75 or supported sm_80 cubin to sm_70.
 pub fn translate(data: &[u8], want_map: bool) -> Result<TranslateResult, String> {
     translate_with_options(data, want_map, &Options::default())
@@ -527,6 +530,25 @@ pub(super) fn translate_with_threads(
                                 )));
                             }
                         }
+                        // A top-addressed frame (a kernel that does not use R1 as its stack
+                        // pointer) can make room too, with one register above the kernel's own for
+                        // the frame's base. The frame is sized before translation, because its
+                        // offsets are measured from that size.
+                        let frame_base = if opts.borrow >= 5
+                            && !b.from_r1
+                            && b.top > b.highest
+                            && b.highest < 253
+                        {
+                            let base = b.highest + 1;
+                            b.room = true;
+                            for regs in b.taken.iter_mut() {
+                                super::regset_set(regs, base);
+                            }
+                            b.frame_bytes = (4 * (b.slot_count() + TOP_FRAME_ROOM) + 15) & !15;
+                            Some(base)
+                        } else {
+                            None
+                        };
                         let placed = placement(
                             b.top + 1,
                             &[],
@@ -563,6 +585,7 @@ pub(super) fn translate_with_threads(
                             false,
                             &held_at,
                             borrowed.as_mut(),
+                            frame_base,
                         ) {
                             Ok(tr) => {
                                 if say_borrows {
@@ -670,6 +693,7 @@ pub(super) fn translate_with_threads(
                             has_product_flags[k],
                             &hold_at,
                             borrowed.as_mut(),
+                            None,
                         )?;
                         result.push((si, tr));
                     }

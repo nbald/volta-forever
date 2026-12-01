@@ -43,6 +43,7 @@ pub(super) fn translate_function(
     has_product_non_pair: bool,
     hold_at: &HashMap<u32, u32>,
     borrow: Option<&mut Borrowed>,
+    frame_base: Option<u32>,
 ) -> Result<TransResult, Refused> {
     if fd.needs_lane && fd.entered_inside {
         return Err(Refused(
@@ -84,6 +85,7 @@ pub(super) fn translate_function(
         scratch_taken: HashMap::new(),
         mem_regs: HashMap::new(),
         base_reg: None,
+        frame_base,
         spilled: HashMap::new(),
         lower_item_idx: None,
         top_again: None,
@@ -252,17 +254,33 @@ pub(super) fn translate_function(
         // on a scoreboard, and what follows the last waits.
         if let Some(spill_regs) = ctx.spilled.get(&i).cloned() {
             let borrow = ctx.borrow.as_ref().unwrap();
-            let depth_at_i = borrow.depth[i].unwrap();
+            let depth_at_i = borrow.depth[i];
             let n_slots = borrow.slot_count() as i32;
+            // The frame is addressed from R1 (the stack pointer), or from the base register kept
+            // for a top-addressed frame.
+            let (base_reg, top_frame) = if borrow.from_r1 {
+                (1, false)
+            } else {
+                (
+                    ctx.frame_base
+                        .ok_or_else(|| Refused("a top-addressed frame's base at a spill".into()))?,
+                    true,
+                )
+            };
+            let frame_bytes = borrow.frame_bytes as i32;
             let mut saves: Vec<Item> = Vec::new();
             let mut backs: Vec<Item> = Vec::new();
             for (k, &r) in spill_regs.iter().enumerate() {
-                let offset = (depth_at_i + 4 * (n_slots + k as i32)) as u32;
+                let offset = if top_frame {
+                    ((4 * (n_slots + k as i32) - frame_bytes) & 0xFFFFFF) as u32
+                } else {
+                    (depth_at_i.unwrap() + 4 * (n_slots + k as i32)) as u32
+                };
                 // STL: save the register into the frame.
                 let stl_word = assemble::assemble(
                     "stl__sImmOffset",
                     &[
-                        ("Ra", assemble::OpVal::Int(1)),
+                        ("Ra", assemble::OpVal::Int(base_reg)),
                         ("Rb", assemble::OpVal::Int(r)),
                         ("Ra_offset", assemble::OpVal::Int(offset)),
                     ],
@@ -280,7 +298,7 @@ pub(super) fn translate_function(
                     "ldl__sImmOffset",
                     &[
                         ("Rd", assemble::OpVal::Int(r)),
-                        ("Ra", assemble::OpVal::Int(1)),
+                        ("Ra", assemble::OpVal::Int(base_reg)),
                         ("Ra_offset", assemble::OpVal::Int(offset)),
                         ("dst_wr_sb", assemble::OpVal::Int(ARRIVES)),
                     ],
@@ -441,6 +459,24 @@ pub(super) fn translate_function(
                 &ctx.pool_taken,
             );
         }
+        // A top-addressed frame with room to make keeps its base from entry: a register the
+        // program does not use, loaded from c[0x0][0x28] before anything that reads the frame.
+        if i == 0
+            && let Some(base) = ctx.frame_base
+        {
+            let word = assemble::assemble(
+                "mov__RCR_RC",
+                &[
+                    ("Rd", assemble::OpVal::Int(base)),
+                    ("Sb_bank", assemble::OpVal::Int(0)),
+                    ("Sb_addr", assemble::OpVal::Int(0x28 / 4)),
+                ],
+            )
+            .ok_or_else(|| Refused("cannot assemble MOV for the frame base".into()))?;
+            let mut item = Item::new(word, 0, "frame base", true);
+            item.what_detail = Some(format!("frame base: R{base}"));
+            around.insert(0, item);
+        }
         around[0].first = true;
         items.append(&mut around);
     }
@@ -448,8 +484,13 @@ pub(super) fn translate_function(
     if has_room {
         let borrow = ctx.borrow.as_mut().unwrap();
         // The frame with the room made: the uniform registers, then as many words as an
-        // instruction put away at once.
-        borrow.frame_bytes = (4 * (borrow.slot_count() + borrow.spill) + 15) & !15;
+        // instruction put away at once. A top-addressed frame was sized before translation, its
+        // offsets measured from that size; the spills must fit in it.
+        if from_r1 {
+            borrow.frame_bytes = (4 * (borrow.slot_count() + borrow.spill) + 15) & !15;
+        } else if 4 * (borrow.slot_count() + borrow.spill) > borrow.frame_bytes {
+            return Err(Refused("a top-addressed frame too small for the room made".into()));
+        }
         if from_r1
             && borrow.frame_bytes > 0
             && let Some(ta) = ctx.top_again

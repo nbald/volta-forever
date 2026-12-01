@@ -2842,6 +2842,7 @@ fn a_turing_packed_conversion_uses_the_scratch_register() {
         false,
         &HashMap::new(),
         None,
+        None,
     )
     .unwrap();
     assert_eq!(result.count, 7, "the five program and scratch registers, and two more");
@@ -2941,6 +2942,7 @@ fn a_turing_zero_fill_load_becomes_a_guarded_load_and_zero_moves() {
         false,
         false,
         &HashMap::new(),
+        None,
         None,
     )
     .unwrap();
@@ -3060,6 +3062,7 @@ fn translate_f2fp(word: u128, scratch_need: u32) -> Result<Vec<Item>, Refused> {
         false,
         false,
         &HashMap::new(),
+        None,
         None,
     )
     .map(|result| result.items)
@@ -3220,6 +3223,7 @@ fn translate_tanh_to_items(word: u128) -> Result<Vec<Item>, Refused> {
         false,
         false,
         &HashMap::new(),
+        None,
         None,
     )
     .map(|result| result.items)

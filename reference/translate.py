@@ -82,6 +82,7 @@ ARRIVES = 4                        # the scoreboard on which a load added by the
 SEQUENCE = 5                       # the scoreboard of the instructions of a sequence that stands for a matrix instruction
 MATRIX = ('ldsm__sImmOffset', 'ldsm__URsIR', 'hmma_x8_')      # Turing's matrix load and product (`Function.matrix_load`, `matrix_product`)
 MATRIX_SCRATCH = 8                 # the registers that the sequence of a matrix instruction computes into
+TOP_FRAME_ROOM = 16                # words a top-addressed frame keeps for the registers room-making puts away at once
 KEPT = 4                           # the registers of what a function with a product keeps of the lane (`Function.kept`)
 GATHERED = 4                       # the registers that keep the elements of B a product gathered (`Function.matrix_product`)
 AROUND = ('wait', 'save', 'restore', 'lane', 'kept', 'settled', 'to pairs', 'from pairs')   # what the translation puts around an instruction, which is not what the instruction became
@@ -787,7 +788,7 @@ class Function:
                 delay(i, p)
         self.save_slots = 1 + max((k for a, b, k in runs), default=-1)
 
-    def translate(self, place, pool, save, lane, kept, gathered, scratch, free, rows_at=None, kept_rows=None, comp_at=None, hold_at=None):
+    def translate(self, place, pool, save, lane, kept, gathered, scratch, free, rows_at=None, kept_rows=None, comp_at=None, hold_at=None, frame_base=None):
         """`place`, `pool`, `save`, `lane`, `kept`, `gathered`, `scratch`, `free`: where the
         uniform registers go, the two registers to compute into, the first of the registers to
         save predicates in, the register of the lane, the first of the registers of what is kept
@@ -796,6 +797,7 @@ class Function:
         (`placement`)."""
         mc = self.mc
         self.place, self.pool_at, self.save_at, self.next_register = place, pool, save, free
+        self.frame_base = frame_base
         self.pool_taken = {}                        # the instructions whose sequence took borrowed registers: the first of them
         self.pool_width = {}                        # and how many
         # Level 3, everything at the instruction: what the instruction at hand was given (a
@@ -933,10 +935,15 @@ class Function:
                 # A store reads its operands late: it says when, and what follows waits; what
                 # is brought back arrives on a scoreboard, and what follows the last waits.
                 b, stl, saves, back = self.borrow, mc.md70.by_name['stl__sImmOffset'], [], []
+                if b.from_r1:
+                    base_reg, top_frame = 1, False
+                else:
+                    base_reg, top_frame = self.frame_base, True
                 for k, r in enumerate(self.spilled[i]):
-                    offset = b.depth[i] + 4 * (b.slot_count() + k)
-                    saves.append(self.late(stl, mc.assemble('stl__sImmOffset', Ra=1, Rb=r, Ra_offset=offset), i, 'room: R%d away' % r))
-                    back.append(Item(mc.assemble('ldl__sImmOffset', Rd=r, Ra=1, Ra_offset=offset, dst_wr_sb=ARRIVES), i, 'room: R%d back' % r))
+                    word = b.slot_count() + k
+                    offset = ((4 * word - b.frame_bytes) & 0xFFFFFF) if top_frame else b.depth[i] + 4 * word
+                    saves.append(self.late(stl, mc.assemble('stl__sImmOffset', Ra=base_reg, Rb=r, Ra_offset=offset), i, 'room: R%d away' % r))
+                    back.append(Item(mc.assemble('ldl__sImmOffset', Rd=r, Ra=base_reg, Ra_offset=offset, dst_wr_sb=ARRIVES), i, 'room: R%d back' % r))
                 back[-1].then = ARRIVES
                 b.spill = max(b.spill, len(self.spilled[i]))
                 new = saves + new + back
@@ -1010,15 +1017,22 @@ class Function:
                 mine.update(at_instr)
                 for item in new:
                     item.borrows = mine
+            if i == 0 and self.frame_base is not None:
+                # A top-addressed frame with room to make keeps its base from entry.
+                new = [Item(mc.assemble('mov__RCR_RC', Rd=self.frame_base, Sb_bank=0, Sb_addr=0x28 // 4), 0,
+                            'frame base: R%d' % self.frame_base)] + new
             new[0].first = True
             items += new
         if self.borrow is not None and self.borrow.room:
             # The frame with the room made: the uniform registers, then as many words as an
             # instruction put away at once.
             b = self.borrow
-            b.frame_bytes = (4 * (b.slot_count() + b.spill) + 15) & ~15
-            if b.from_r1 and b.frame_bytes and self._top_again is not None:
-                raise Refused('a frame for the translation, and the top of the stack is read again at 0x%x' % (16 * self._top_again))
+            if b.from_r1:
+                b.frame_bytes = (4 * (b.slot_count() + b.spill) + 15) & ~15
+                if b.frame_bytes and self._top_again is not None:
+                    raise Refused('a frame for the translation, and the top of the stack is read again at 0x%x' % (16 * self._top_again))
+            elif 4 * (b.slot_count() + b.spill) > b.frame_bytes:
+                raise Refused('a top-addressed frame too small for the room made')
             if self._lower is not None:
                 if b.frame_bytes:
                     self._lower.word = mc.assemble('iadd3_imm__RsIR_RIR', Rd=1, Ra=1, Sb=-b.frame_bytes, Rc=255) | (self._lower.word & (63 << WAIT))
@@ -1353,9 +1367,14 @@ class Function:
         it cannot be."""
         i = self.at
         d = self.src[i]
-        if i == 0 or not self._entry_sets_r1 or self.borrow.depth[i] is None or any(l == 'R' and r == 1 for l, r in d.writes):
-            # (Nor at an instruction that moves the stack pointer: what is put away before it
-            # would be looked for elsewhere after it.)
+        if i == 0:
+            return None
+        if self.borrow.from_r1:
+            if not self._entry_sets_r1 or self.borrow.depth[i] is None or any(l == 'R' and r == 1 for l, r in d.writes):
+                # (Nor at an instruction that moves the stack pointer: what is put away before it
+                # would be looked for elsewhere after it.)
+                return None
+        elif self.frame_base is None:
             return None
         if not (self.successors[i] == [i + 1] and not self.external[i] and (d.kind != 'BRU' or d.mnemonic in ('BSSY', 'BMOV'))):
             return None
@@ -1448,7 +1467,8 @@ class Function:
             if self.borrow.depth[i] is None:
                 raise Refused('a uniform register in memory at 0x%x, where the stack pointer is not known' % (16 * i))
             return 1, self.borrow.depth[i] + 4 * word
-        return self.frame_top(i, items), self.borrow.slot_offset(word) & 0xFFFFFF
+        top = self.frame_base if self.frame_base is not None else self.frame_top(i, items)
+        return top, self.borrow.slot_offset(word) & 0xFFFFFF
 
     def load_word(self, word, rd, i, items, what):
         top, offset = self.slot(word, i, items)
@@ -3140,6 +3160,16 @@ def translate(data, mc=None, listing=None, lives=None):
                     uses_r1 = any(l == 'R' and r == 1 for d in f.src
                                   for l, r, *_ in d.reads + [w + (None,) for w in d.writes])
                     b.room = b.from_r1 = BORROW >= 5 and b.r1_fixed and (entry_sets_r1 or uses_r1)
+                    # A top-addressed frame can make room too, with one register above the
+                    # kernel's own for the base of the frame. The frame is sized before
+                    # translation, its offsets measured from that size.
+                    frame_base = None
+                    if BORROW >= 5 and not b.from_r1 and b.top > b.highest and b.highest + 1 <= 253:
+                        frame_base = b.highest + 1
+                        b.room = True
+                        for k in range(len(b.taken)):
+                            b.taken[k] |= 1 << frame_base
+                        b.frame_bytes = (4 * (b.slot_count() + TOP_FRAME_ROOM) + 15) & ~15
                     # A uniform predicate held in a register between the instructions that name
                     # it: one register that holds nothing through all its lives.
                     spans = collections.defaultdict(set)
@@ -3157,7 +3187,7 @@ def translate(data, mc=None, listing=None, lives=None):
                             raise Refused('no register holds nothing through the lives of uniform predicate UP%d' % q)
                     # Above the registers that may be taken: those the predicates are saved in, only.
                     where = placement(b.top + 1, [], set(), False, f.save_slots, False, 0, False, {}, [], {}, [])
-                    out = {indices[0]: f.translate(dict(b.homes), None, where[2], None, None, None, None, where[7], {}, {}, {}, held_at)}
+                    out = {indices[0]: f.translate(dict(b.homes), None, where[2], None, None, None, None, where[7], {}, {}, {}, held_at, frame_base)}
                     if os.environ.get('VF_BORROW_SAY'):
                         print('  registers\t%s\t%d\t%d\tlevel 3\tuniform %d\thomed %d\tin memory %d\tframe %d\tsaves %d\theld %d\tproducts %d\tgave up: %s'
                               % (f.name, f.registers, max(r[2] for r in out.values()), len(f.uniform), len(b.homes),
