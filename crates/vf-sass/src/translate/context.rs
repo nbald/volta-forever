@@ -290,10 +290,7 @@ impl Ctx<'_> {
         } else {
             // A top-addressed frame with room to make keeps a base register loaded at entry;
             // otherwise the top is loaded at this instruction.
-            let top = match self.frame_base {
-                Some(base) => base,
-                None => self.frame_top(i, items)?,
-            };
+            let top = self.frame_top(i, items)?;
             let borrow = self.borrow.as_ref().unwrap();
             let offset = (4 * slot_word).wrapping_sub(borrow.frame_bytes) & 0xFFFFFF;
             Ok((top, offset))
@@ -320,7 +317,12 @@ impl Ctx<'_> {
         if let Some(r) = self.base_reg {
             return Ok(r);
         }
-        let r = self.take(1, None)?;
+        // A top-addressed frame with room to make keeps one register for its base, so none is
+        // taken (the instruction may have none to give).
+        let r = match self.frame_base {
+            Some(base) => base,
+            None => self.take(1, None)?,
+        };
         self.base_reg = Some(r);
         let word = assemble::assemble(
             "mov__RCR_RC",

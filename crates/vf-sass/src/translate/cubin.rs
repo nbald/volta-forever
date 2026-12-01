@@ -534,12 +534,17 @@ pub(super) fn translate_with_threads(
                         // pointer) can make room too, with one register above the kernel's own for
                         // the frame's base. The frame is sized before translation, because its
                         // offsets are measured from that size.
+                        // Above every register the kernel may use: the parser's highest misses
+                        // what a matrix load or product writes as a range, so the declared count
+                        // is the safe lower bound.
+                        let first_free = (b.highest + 1).max(f.registers);
                         let frame_base = if opts.borrow >= 5
                             && !b.from_r1
                             && b.top > b.highest
-                            && b.highest < 253
+                            && first_free <= b.top
+                            && first_free <= 253
                         {
-                            let base = b.highest + 1;
+                            let base = first_free;
                             b.room = true;
                             for regs in b.taken.iter_mut() {
                                 super::regset_set(regs, base);

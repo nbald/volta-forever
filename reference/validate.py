@@ -3743,9 +3743,13 @@ def check_room(mc, name, old, parts, tb, result_code, original_code,
         if back_counts[v] != 1:
             say(parts[0][0], old, 'room: R%d' % v, 'R: register R%d has %d back instructions (expected 1)' % (v, back_counts[v]))
 
-    # Rule P: check the offsets. The depth at this instruction must be known.
+    # Rule P: the offsets. An R1-addressed frame needs the depth of R1; a top-addressed frame
+    # addresses the room through the base register loaded from c[0x0][0x28] (rule V checks it),
+    # and its offsets are measured from the end of the pre-sized frame.
     depth = r1_depths.get(i75)
-    if depth is None and all_regs:
+    uses_r1 = any(re.match(r'(@!?P\d )?STL \[R1(?:\+|\]|$)', tb[new // 16] or '') for new, _ in aways)
+    top_frame = depth is None and bool(all_regs) and not uses_r1
+    if depth is None and all_regs and not top_frame:
         say(parts[0][0], old, 'room', 'P: room made at instruction 0x%x where the depth of R1 is not known' % old)
     n_slots = len(frame_slots)
     if depth is not None:
@@ -3829,6 +3833,61 @@ def check_room(mc, name, old, parts, tb, result_code, original_code,
             if expected_offset in offsets_used:
                 say(aways[k][0], old, aways[k][1], 'P: two registers put away in the same word (offset 0x%x)' % expected_offset)
             offsets_used.add(expected_offset)
+    elif top_frame:
+        def signed_offset(text):
+            return int(text, 16) if not text.startswith('-') else -int(text[1:], 16)
+        for k, (new, w) in enumerate(aways):
+            v = away_regs[k]
+            t = tb[new // 16] or ''
+            expected_offset = 4 * (n_slots + k) - frame_bytes
+            m = re.match(r'(@!?P\d )?STL \[(R\d+)(?:\+?(-?0x[0-9a-f]+))?\], (R\d+)$', t)
+            if not m:
+                say(new, old, w, 'P: not STL [Rbase+offset], Rv')
+                continue
+            rb_got, rv = m.group(2), int(m.group(4)[1:])
+            offset_val = signed_offset(m.group(3)) if m.group(3) else 0
+            if rb_got == 'R1':
+                say(new, old, w, 'P: away from R1 in a top-addressed frame')
+            if offset_val != expected_offset:
+                say(new, old, w, 'P: away offset 0x%x, expected %d (4*(%d+%d) - %d)' % (offset_val, expected_offset, n_slots, k, frame_bytes))
+            if rv != v:
+                say(new, old, w, 'P: stores R%d but should store R%d' % (rv, v))
+            if m.group(1):
+                say(new, old, w, 'R: puts R%d away under a guard: where it does not hold, R%d is not put away and is brought back all the same' % (v, v))
+            word = int.from_bytes(result_code[new:new + 16], 'little')
+            if (word >> READ_BARRIER) & 7 == 7:
+                say(new, old, w, 'R: away does not say on a scoreboard when it has read')
+        for k, (new, w) in enumerate(backs):
+            v = back_regs[k]
+            t = tb[new // 16] or ''
+            away_index = next((j for j, (_, ww) in enumerate(aways) if parse_room_reg(ww) == v), None)
+            if away_index is None:
+                say(new, old, w, 'R: register R%d has back without away' % v)
+                continue
+            expected_offset = 4 * (n_slots + away_index) - frame_bytes
+            m = re.match(r'LDL(?:\.LU)? (R\d+), \[(R\d+)(?:\+?(-?0x[0-9a-f]+))?\]$', t)
+            if not m:
+                say(new, old, w, 'P: not LDL Rv, [Rbase+offset]')
+                continue
+            rv, rb_got = int(m.group(1)[1:]), m.group(2)
+            offset_val = signed_offset(m.group(3)) if m.group(3) else 0
+            if rb_got == 'R1':
+                say(new, old, w, 'P: back from R1 in a top-addressed frame')
+            if offset_val != expected_offset:
+                say(new, old, w, 'P: back offset 0x%x, expected %d' % (offset_val, expected_offset))
+            if rv != v:
+                say(new, old, w, 'R: loads into R%d but should load R%d' % (rv, v))
+            word = int.from_bytes(result_code[new:new + 16], 'little')
+            if (word >> WRITE_BARRIER) & 7 == 7:
+                say(new, old, w, 'R: back does not name a write scoreboard')
+        if backs:
+            last_back_new = backs[-1][0]
+            last_back_word = int.from_bytes(result_code[last_back_new:last_back_new + 16], 'little')
+            back_sb = (last_back_word >> WRITE_BARRIER) & 7
+            if back_sb != 7:
+                waited, where = waited_after(result_code, last_back_new, back_sb)
+                if not waited:
+                    say(where, old, 'room: back', 'R: the instruction after the last back does not wait for scoreboard %d' % back_sb)
     # Check the next instruction after the last STL (away) waits for its read scoreboard.
     if aways:
         last_away_new = aways[-1][0]

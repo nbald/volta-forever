@@ -253,28 +253,25 @@ pub(super) fn translate_function(
         // operands late: it says when, and what follows waits; what is brought back arrives
         // on a scoreboard, and what follows the last waits.
         if let Some(spill_regs) = ctx.spilled.get(&i).cloned() {
-            let borrow = ctx.borrow.as_ref().unwrap();
-            let depth_at_i = borrow.depth[i];
-            let n_slots = borrow.slot_count() as i32;
-            // The frame is addressed from R1 (the stack pointer), or from the base register kept
-            // for a top-addressed frame.
-            let (base_reg, top_frame) = if borrow.from_r1 {
-                (1, false)
-            } else {
+            let (from_r1, depth_at_i, n_slots, frame_bytes) = {
+                let borrow = ctx.borrow.as_ref().unwrap();
                 (
-                    ctx.frame_base
-                        .ok_or_else(|| Refused("a top-addressed frame's base at a spill".into()))?,
-                    true,
+                    borrow.from_r1,
+                    borrow.depth[i],
+                    borrow.slot_count() as i32,
+                    borrow.frame_bytes as i32,
                 )
             };
-            let frame_bytes = borrow.frame_bytes as i32;
+            // The frame is addressed from R1 (the stack pointer), or from the register kept for a
+            // top-addressed frame's base, loaded at this instruction from c[0x0][0x28].
             let mut saves: Vec<Item> = Vec::new();
+            let base_reg = if from_r1 { 1 } else { ctx.frame_top(i, &mut saves)? };
             let mut backs: Vec<Item> = Vec::new();
             for (k, &r) in spill_regs.iter().enumerate() {
-                let offset = if top_frame {
-                    ((4 * (n_slots + k as i32) - frame_bytes) & 0xFFFFFF) as u32
-                } else {
+                let offset = if from_r1 {
                     (depth_at_i.unwrap() + 4 * (n_slots + k as i32)) as u32
+                } else {
+                    ((4 * (n_slots + k as i32) - frame_bytes) & 0xFFFFFF) as u32
                 };
                 // STL: save the register into the frame.
                 let stl_word = assemble::assemble(
@@ -458,24 +455,6 @@ pub(super) fn translate_function(
                 hold_at,
                 &ctx.pool_taken,
             );
-        }
-        // A top-addressed frame with room to make keeps its base from entry: a register the
-        // program does not use, loaded from c[0x0][0x28] before anything that reads the frame.
-        if i == 0
-            && let Some(base) = ctx.frame_base
-        {
-            let word = assemble::assemble(
-                "mov__RCR_RC",
-                &[
-                    ("Rd", assemble::OpVal::Int(base)),
-                    ("Sb_bank", assemble::OpVal::Int(0)),
-                    ("Sb_addr", assemble::OpVal::Int(0x28 / 4)),
-                ],
-            )
-            .ok_or_else(|| Refused("cannot assemble MOV for the frame base".into()))?;
-            let mut item = Item::new(word, 0, "frame base", true);
-            item.what_detail = Some(format!("frame base: R{base}"));
-            around.insert(0, item);
         }
         around[0].first = true;
         items.append(&mut around);

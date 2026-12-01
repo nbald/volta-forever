@@ -938,7 +938,7 @@ class Function:
                 if b.from_r1:
                     base_reg, top_frame = 1, False
                 else:
-                    base_reg, top_frame = self.frame_base, True
+                    base_reg, top_frame = self.frame_top(i, saves), True
                 for k, r in enumerate(self.spilled[i]):
                     word = b.slot_count() + k
                     offset = ((4 * word - b.frame_bytes) & 0xFFFFFF) if top_frame else b.depth[i] + 4 * word
@@ -1017,10 +1017,6 @@ class Function:
                 mine.update(at_instr)
                 for item in new:
                     item.borrows = mine
-            if i == 0 and self.frame_base is not None:
-                # A top-addressed frame with room to make keeps its base from entry.
-                new = [Item(mc.assemble('mov__RCR_RC', Rd=self.frame_base, Sb_bank=0, Sb_addr=0x28 // 4), 0,
-                            'frame base: R%d' % self.frame_base)] + new
             new[0].first = True
             items += new
         if self.borrow is not None and self.borrow.room:
@@ -1410,7 +1406,9 @@ class Function:
         memory (c[0x0][0x28]; the frame of the translation is right under it): loaded once, by
         an item added to `items`. Not the stack pointer: the program moves that one."""
         if self._base is None:
-            self._base = self.take(1)
+            # A top-addressed frame with room to make keeps a register for its base, so none is
+            # taken (the instruction may have none to give).
+            self._base = self.frame_base if self.frame_base is not None else self.take(1)
             items.append(Item(self.mc.assemble('mov__RCR_RC', Rd=self._base, Sb_bank=0, Sb_addr=0x28 // 4), i, 'mem: base'))
         return self._base
 
@@ -1467,8 +1465,7 @@ class Function:
             if self.borrow.depth[i] is None:
                 raise Refused('a uniform register in memory at 0x%x, where the stack pointer is not known' % (16 * i))
             return 1, self.borrow.depth[i] + 4 * word
-        top = self.frame_base if self.frame_base is not None else self.frame_top(i, items)
-        return top, self.borrow.slot_offset(word) & 0xFFFFFF
+        return self.frame_top(i, items), self.borrow.slot_offset(word) & 0xFFFFFF
 
     def load_word(self, word, rd, i, items, what):
         top, offset = self.slot(word, i, items)
@@ -3164,8 +3161,9 @@ def translate(data, mc=None, listing=None, lives=None):
                     # kernel's own for the base of the frame. The frame is sized before
                     # translation, its offsets measured from that size.
                     frame_base = None
-                    if BORROW >= 5 and not b.from_r1 and b.top > b.highest and b.highest + 1 <= 253:
-                        frame_base = b.highest + 1
+                    first_free = max(b.highest + 1, f.registers)
+                    if BORROW >= 5 and not b.from_r1 and b.top > b.highest and first_free <= b.top and first_free <= 253:
+                        frame_base = first_free
                         b.room = True
                         for k in range(len(b.taken)):
                             b.taken[k] |= 1 << frame_base
