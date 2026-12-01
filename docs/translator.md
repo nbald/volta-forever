@@ -529,9 +529,11 @@ stops vLLM; FlashInfer's attention kernels at 246 to 248 registers):
   after the first instruction (which must be the one that sets R1 from
   `c[0x0][0x28]`). A kernel that does not use R1 at all needs none of that: its
   frame is addressed from `c[0x0][0x28]`, loaded into a register of the
-  translation once, where it first reads or writes it, and the stack pointer is
-  not lowered. Room is made only in the first form: what is put away and
-  brought back is addressed from the stack pointer.
+  translation at each instruction that reads or writes it (once per
+  instruction; the register is taken for that instruction only, since the
+  program never keeps it), and the stack pointer is not lowered. Room is made
+  only in the first form: what is put away and brought back is addressed from
+  the stack pointer.
 - The pool, the base register, and the scratch registers of a tensor-core
   sequence are taken among the program's registers that hold nothing at that
   instruction.
@@ -552,6 +554,13 @@ the first is refused, so a kernel that fits in its own registers keeps its layou
 and its count; it is not made for a kernel that declares its block size, whose
 CTA is preserved. The section's register count follows the highest register
 taken.
+
+The attempt is made with `VF_BORROW` 6, 7 and 9 only (7 is the default); with 4,
+5 or 8 it is not tried, so bisecting with `VF_BORROW=8` will not exercise it. It
+raises the ceiling, not the contiguity of the registers: when the kernel's own
+highest is already at or above `252` less the predicates it saves, the second
+attempt is the same allocation as the first, and no higher ceiling makes an
+aligned run of eight that is not there.
 
 
 ### Room

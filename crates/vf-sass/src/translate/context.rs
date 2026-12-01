@@ -300,7 +300,8 @@ impl Ctx<'_> {
         item.what_detail = detail;
         Ok(item)
     }
-    /// Level 3: the register holding the top of the frame at this instruction, loaded once.
+    /// Level 3: the register holding the top of the frame at this instruction, loaded there
+    /// (`base_reg` caches it only within the instruction; the walk clears it for the next one).
     pub(super) fn frame_top(&mut self, i: usize, items: &mut Vec<Item>) -> Result<u32, Refused> {
         if let Some(r) = self.base_reg {
             return Ok(r);
