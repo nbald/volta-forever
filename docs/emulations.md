@@ -856,7 +856,10 @@ global to shared memory becomes a load and a store under its predicate, and the 
 of two f32 to f16x2, `F2FP.PACK_AB`: each f32 is `cvt.rn.f16.f32`, a single rounding to nearest
 even, `Ra` in the high half and `Rb` in the low one. The translation is two `F2F.F16.F32`, the
 high one into a register of the translation, and a `PRMT` (selector `0x5410`) that packs their
-low halves into the destination; `Rd` may be `Rb`. Three instructions for one. The CUDA 13.5
+low halves into the destination; `Rd` may be `Rb`. Three instructions for one. Both `F2F`s
+wait on all six scoreboards (mask `63`, as the sm_80 packer's conversion does), so a packed
+conversion drains every outstanding scoreboarded operation twice; narrowing the first
+conversion's wait to the source's scoreboards is possible but needs a measured case. The CUDA 13.5
 cuBLAS half GEMM uses it: on a V100 all 65,536 outputs of the probe's GEMM are the CPU
 reference's, and the same probe run natively on an RTX 3060 (where the F2FP is the hardware's)
 gives the same (`runtime-13.5-ptx` of `tests/gpu/run.sh`). And two for bfloat16, which vLLM's
