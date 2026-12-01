@@ -4,6 +4,15 @@
 
 ### Fixed
 
+- A kernel that does not use R1 as its stack pointer (its frame is addressed from
+  `c[0x0][0x28]`) can now make room: when level 3 finds no 8 registers in a row, it keeps one
+  register above the kernel's own (the first above its declared count) for the frame's base,
+  sizes the frame before translation (the spills' offsets are measured from its size), and
+  addresses the save and restore through that base. The six `128x128` half kernels of the CUDA
+  13.5 cuBLAS image: four translate and the independent validator accepts them (98 functions of
+  that image, 0 problems); the two `_tn` variants declare 254 registers and are refused, with no
+  register left for the base. A 128×128 and a 256×256 half GEMM on a V100 are both the CPU
+  reference's (`tests/gpu/run.sh`). The Python reference mirrors the translation.
 - Turing's `MUFU.TANH` (tanh of one f32), which sm_70 has no instruction for, is translated
   to the arithmetic the PTX lowering of `tanh.approx.f32` already uses — `FMUL` by `2*log2(e)`,
   `MUFU.EX2`, `FADD` one, `MUFU.RCP`, `FMUL` by -2, `FADD` one — in one register, with each
