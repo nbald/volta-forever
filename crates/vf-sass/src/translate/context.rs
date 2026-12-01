@@ -245,10 +245,11 @@ impl Ctx<'_> {
             "a sequence that goes by the lane in a function that was not given a register for it".into(),
         ))
     }
-    /// The first of the registers that a sequence computes into: those of a matrix instruction
-    /// (`MATRIX_SCRATCH` of them), or the one register of a Turing F2FP's high half. At level 3:
-    /// that many in a row from an even one.
-    pub(super) fn scratch(&mut self) -> Result<u32, Refused> {
+    /// The first of the `width` registers that a sequence computes into: `MATRIX_SCRATCH` for a
+    /// matrix instruction, one for a Turing F2FP's high half. Where the function was given them,
+    /// the first of those placed for it; at level 3 `width` taken at the instruction (from an even
+    /// one when `width` is more than one).
+    pub(super) fn scratch(&mut self, width: u32) -> Result<u32, Refused> {
         if let Some(r) = self.scratch_at_reg {
             return Ok(r);
         }
@@ -256,7 +257,7 @@ impl Ctx<'_> {
             if let Some(&r) = self.scratch_taken.get(&self.at) {
                 return Ok(r);
             }
-            let r = self.take(MATRIX_SCRATCH, None)?;
+            let r = self.take(width, None)?;
             self.scratch_taken.insert(self.at, r);
             return Ok(r);
         }
@@ -649,7 +650,7 @@ impl Ctx<'_> {
         use assemble::OpVal::Int;
         let asm = assemble::assemble;
         let lane = self.lane()?;
-        let t = self.scratch()?;
+        let t = self.scratch(MATRIX_SCRATCH)?;
         let q = self.q.ok_or_else(|| Refused("kept_for_rows without a plan".into()))?;
         let plan_kept = q.kept();
 
@@ -834,7 +835,7 @@ impl Ctx<'_> {
             None
         };
 
-        let s = self.scratch()?;
+        let s = self.scratch(MATRIX_SCRATCH)?;
         // The scoreboard for shuffles and loads: not the one the products use.
         let board = if result == ARRIVES { SEQUENCE } else { ARRIVES };
         let mut new: Vec<Item> = Vec::new();

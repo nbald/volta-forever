@@ -14,7 +14,7 @@ use crate::rule;
 
 use super::context::{Ctx, apply_rule};
 use super::util::{late, put_operand_by_class};
-use super::{ARRIVES, Item, LATE_WRITER_KINDS, Refused, SEQUENCE, with_stall};
+use super::{ARRIVES, Item, LATE_WRITER_KINDS, MATRIX_SCRATCH, Refused, SEQUENCE, with_stall};
 
 // ---- Turing's matrix instructions -----------------------------------------------------------------------
 // Volta has neither. What stands for them is what the layer already does in program text
@@ -74,7 +74,7 @@ pub(super) fn translate_matrix_load(
         None
     };
     let lane = ctx.lane()?;
-    let s = ctx.scratch()?;
+    let s = ctx.scratch(MATRIX_SCRATCH)?;
     let (part, group, other, sum_) = (s, s + 1, s + 2, s + 3);
     // s + 4 to s + 7: the second rows of a transposed load
     let result = d.op_or(OP_DST_WR_SB, 7);
@@ -527,7 +527,7 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
                 "a product in a function that was not given the registers it keeps".into(),
             ));
         };
-        let s = ctx.scratch()?;
+        let s = ctx.scratch(MATRIX_SCRATCH)?;
         low = low_r;
         high = low_r + 1;
         half = low_r + 2;

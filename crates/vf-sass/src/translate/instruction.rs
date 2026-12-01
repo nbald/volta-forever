@@ -637,8 +637,10 @@ fn translate_f2fp_f16(ctx: &mut Ctx<'_>, i: usize, d: &Decoded) -> Result<Vec<It
         register
     } else {
         // No pool: the high half is converted in the scratch register that `parse` placed for
-        // it (one per function, not one for each conversion: they do not overlap).
-        ctx.scratch()?
+        // it (one per function, not one for each conversion: they do not overlap). At level 3 no
+        // scratch is placed; `pool(1)` already took one register at the instruction, so reaching
+        // here means none was free and `scratch(1)` refuses likewise.
+        ctx.scratch(1)?
     };
     let mut convert = |dest: u32, source: u32, guarded: bool, what: &'static str| -> Result<(), Refused> {
         let mut ops = vec![
