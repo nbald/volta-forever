@@ -3056,12 +3056,12 @@ fn a_packed_conversion_with_no_high_source_packs_zero() {
 /// translator refuses elsewhere.)
 #[test]
 fn a_packed_conversion_of_another_format_is_refused() {
-    use crate::generated::fields::{OP_DSTFMT, OP_SATFINITE};
+    use crate::generated::fields::{OP_DSTFMT, OP_RELU, OP_RNDMODE, OP_SATFINITE};
     let cases = [
         (OP_DSTFMT, 1, "dstfmt"),
         (OP_SATFINITE, 1, "satfinite"),
-        (116, 1, "relu"),
-        (118, 3, "rndMode"),
+        (OP_RELU, 1, "relu"),
+        (OP_RNDMODE, 3, "rndMode"),
     ];
     for (operand, value, what) in cases {
         let word = with_operand(small_f2fp(), operand, value);

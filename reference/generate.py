@@ -392,6 +392,7 @@ def emit_field_data(f, fc, onc):
         'num', 'mode', 'dstfmt', 'dst_wr_sb', 'SRa', 'shflmd', 'imm8', 'scaleU5',
         'satfinite', 'altfmt', 'size', 'step', 'tnspA', 'tnspB', 'srcfmt',
         'Pv', 'Sc', 'cw', 'lut', 'pop',
+        'e', 'cop', 'sem', 'sco', 'relu', 'merge', 'rndMode',
     ]
     lines.append('// Named constants for operand names the translator uses.')
     for name in translator_ops:

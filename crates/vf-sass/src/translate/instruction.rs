@@ -490,7 +490,7 @@ pub(super) fn sm70_ldg_without_hints(d: &Decoded) -> Option<u128> {
 fn sm70_ldg(d: &Decoded, pg: u32, pg_not: u32) -> Option<u128> {
     // The source's e, sem, sco and cop are fields 2, 6, 7 and 4 of the sm_75 class (their names
     // in `OP_NAMES`); the values are those of the sm_70 enumerations too.
-    let e = match d.op_or(2, 255) {
+    let e = match d.op_or(OP_E, 255) {
         0 => "noe",
         1 => "E",
         _ => return None,
@@ -501,21 +501,21 @@ fn sm70_ldg(d: &Decoded, pg: u32, pg_not: u32) -> Option<u128> {
         6 => "_128",
         _ => return None,
     };
-    let sem = match d.op_or(6, 255) {
+    let sem = match d.op_or(OP_SEM, 255) {
         0 => "CONSTANT",
         1 => "WEAK",
         2 => "STRONG",
         3 => "MMIO",
         _ => return None,
     };
-    let sco = match d.op_or(7, 255) {
+    let sco = match d.op_or(OP_SCO, 255) {
         0 => "CTA",
         1 => "SM",
         2 => "GPU",
         3 => "SYS",
         _ => return None,
     };
-    let cop = match d.op_or(4, 255) {
+    let cop = match d.op_or(OP_COP, 255) {
         0 => "EF",
         1 => "EN",
         2 => "EL",
@@ -611,18 +611,18 @@ fn translate_ldg_without_hints(ctx: &mut Ctx<'_>, i: usize, d: &Decoded) -> Resu
 /// rounding to f16 (the form the half kernels use) is translated.
 fn translate_f2fp_f16(ctx: &mut Ctx<'_>, i: usize, d: &Decoded) -> Result<Vec<Item>, Refused> {
     // dstfmt 73, satfinite 107, relu 116, merge 117, rndMode 118 (names in `OP_NAMES`).
-    if d.op_or(73, 0) != 0
-        || d.op_or(107, 0) != 0
-        || d.op_or(116, 0) != 0
-        || d.op_or(117, 0) != 0
-        || d.op_or(118, 0) != 0
+    if d.op_or(OP_DSTFMT, 0) != 0
+        || d.op_or(OP_SATFINITE, 0) != 0
+        || d.op_or(OP_RELU, 0) != 0
+        || d.op_or(OP_MERGE, 0) != 0
+        || d.op_or(OP_RNDMODE, 0) != 0
     {
         return Err(Refused(format!(
             "F2FP with a destination format or a rounding that is not translated at 0x{:x}",
             16 * i
         )));
     }
-    let (rd, high, low) = (d.op_or(OP_RD, 255), d.op_or(OP_RA, 255), d.op_or(13, 255));
+    let (rd, high, low) = (d.op_or(OP_RD, 255), d.op_or(OP_RA, 255), d.op_or(OP_RB, 255));
     if rd == 255 || low == 255 {
         return Err(Refused(format!(
             "F2FP without a destination or a low source at 0x{:x}",
