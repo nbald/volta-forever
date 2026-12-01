@@ -130,6 +130,10 @@ fn translate_one_non_same(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<It
     if name == "f2fp__RRR" {
         return translate_f2fp_f16(ctx, i, d);
     }
+    // 8d. MUFU.TANH (Turing): tanh of one f32, which sm_70 has no instruction for.
+    if name == "mufu__RRR_RR" && d.op_or(OP_MUFUOP, 0) == 9 {
+        return translate_tanh(ctx, i, d);
+    }
 
     // 9. Rule
     if let Some(target) = rule::rule_of_target(d.class_id) {
@@ -679,5 +683,111 @@ fn translate_f2fp_f16(ctx: &mut Ctx<'_>, i: usize, d: &Decoded) -> Result<Vec<It
     // The source's write barrier is the translation's last instruction's, or none.
     let permute = (permute & !(7u128 << WRITE_BARRIER)) | ((d.word >> WRITE_BARRIER) & 7) << WRITE_BARRIER;
     items.push(Item::new(permute, i, "f2fp: pack halves", true));
+    Ok(items)
+}
+
+/// Turing's `MUFU.TANH Rd, Rb`: sm_70 has no tanh. The lowering is the one the PTX path uses for
+/// `tanh.approx.f32`: tanh(x) = 1 - 2/(exp(2x) + 1), from `MUFU.EX2` and `MUFU.RCP` (both on
+/// sm_70), through one register of the translation. Each step waits on the previous one by its
+/// scoreboard; the last step, a MUFU, signals the source's scoreboard after the destination is
+/// written (a fixed-latency add cannot).
+fn translate_tanh(ctx: &mut Ctx<'_>, i: usize, d: &Decoded) -> Result<Vec<Item>, Refused> {
+    use assemble::OpVal::{Int, Str};
+    let (rd, x) = (d.op_or(OP_RD, 255), d.op_or(OP_RB, 255));
+    let (pg, pg_not) = (d.op_or(OP_PG, 7), d.op_or(OP_PG_AT_NOT, 0));
+    let src_wait = d.op_or(OP_REQ_BIT_SET, 0);
+    let board = d.op_or(OP_DST_WR_SB, 7);
+    // The temporary is neither the destination (the steps write it before the last, and the last
+    // step reads it again) nor the source (`take` will not hand out a live register).
+    let mut t = match ctx.pool(1) {
+        Ok(r) => r,
+        Err(_) => ctx.scratch(1)?,
+    };
+    if t == rd {
+        t = ctx.take(1, Some("no scratch register apart from the destination of a MUFU.TANH"))?;
+    }
+    let step = |name: &str, ops: &[(&str, assemble::OpVal<'_>)], what: &'static str| -> Result<Item, Refused> {
+        let word =
+            assemble::assemble(name, ops).ok_or_else(|| Refused(format!("cannot assemble {name} for a MUFU.TANH")))?;
+        Ok(Item::new(word, i, what, true))
+    };
+    let wait_arrives = Int(1 << ARRIVES);
+    let mut items = vec![
+        step(
+            "fmul__RIR_RI",
+            &[
+                ("Rd", Int(t)),
+                ("Ra", Int(x)),
+                ("Sb", Int(0x4038AA3B)),
+                ("req_bit_set", Int(src_wait)),
+            ],
+            "tanh: times 2 log2 e",
+        )?,
+        step(
+            "mufu__RRR_RR",
+            &[
+                ("Rd", Int(t)),
+                ("Rb", Int(t)),
+                ("mufuop", Str("EX2")),
+                ("dst_wr_sb", Int(ARRIVES)),
+            ],
+            "tanh: exp 2x",
+        )?,
+        step(
+            "fadd__RRI_RI",
+            &[
+                ("Rd", Int(t)),
+                ("Ra", Int(t)),
+                ("Sc", Int(0x3F800000)),
+                ("req_bit_set", wait_arrives.clone()),
+            ],
+            "tanh: exp 2x plus one",
+        )?,
+        step(
+            "mufu__RRR_RR",
+            &[
+                ("Rd", Int(t)),
+                ("Rb", Int(t)),
+                ("mufuop", Str("RCP")),
+                ("dst_wr_sb", Int(ARRIVES)),
+            ],
+            "tanh: reciprocal",
+        )?,
+        step(
+            "fmul__RIR_RI",
+            &[
+                ("Rd", Int(t)),
+                ("Ra", Int(t)),
+                ("Sb", Int(0xC0000000)),
+                ("req_bit_set", wait_arrives),
+            ],
+            "tanh: twice, negated",
+        )?,
+        step(
+            "fadd__RRI_RI",
+            &[
+                ("Rd", Int(rd)),
+                ("Ra", Int(t)),
+                ("Sc", Int(0x3F800000)),
+                ("Pg", Int(pg)),
+                ("Pg_not", Int(pg_not)),
+            ],
+            "tanh: one more",
+        )?,
+    ];
+    if board != 7 {
+        // A MUFU, the only step that can signal the source's scoreboard; it reads the result so
+        // that it issues after it is written. Its own result is of no use (the temporary is dead).
+        items.push(step(
+            "mufu__RRR_RR",
+            &[
+                ("Rd", Int(t)),
+                ("Rb", Int(rd)),
+                ("mufuop", Str("RCP")),
+                ("dst_wr_sb", Int(board)),
+            ],
+            "tanh: say the result is there",
+        )?);
+    }
     Ok(items)
 }

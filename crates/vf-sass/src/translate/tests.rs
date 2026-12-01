@@ -3094,3 +3094,131 @@ fn the_half_test_kernel_is_translated() {
     assert_eq!(count("f2fp: convert low half"), 1);
     assert_eq!(count("f2fp: pack halves"), 1);
 }
+
+/// A `MUFU.TANH Rd, Rb` word of the CUDA 13.5 cuBLAS GELU kernels (its registers are made small
+/// in the tests). sm_70 has no tanh; the sequence is the one the PTX path uses for
+/// `tanh.approx.f32`, and its last step is a MUFU that signals the source's scoreboard.
+const TANH_WORD: u128 = 0x000e6400000024000000005400537308;
+
+fn small_tanh() -> u128 {
+    use crate::generated::fields::{OP_RB, OP_RD};
+    let word = with_operand(TANH_WORD, OP_RD, 2);
+    with_operand(word, OP_RB, 3)
+}
+
+fn tanh_function(word: u128) -> FuncData {
+    let mut dec75 = Decoder::new(75);
+    let exit = assemble::assemble("exit_", &[]).unwrap();
+    FuncData {
+        name: "tanh_test".into(),
+        registers: 8,
+        tables: vec![],
+        src: vec![
+            dec75.decode(word).expect("sm_75 MUFU.TANH"),
+            dec75.decode(exit).expect("sm_75 EXIT"),
+        ],
+        uniform: vec![],
+        pairs: vec![],
+        needs_pool: false,
+        uniform_predicates: vec![],
+        highest: 3,
+        scratch_need: 1,
+        needs_lane: false,
+        product_count: 0,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+    }
+}
+
+fn translate_tanh_to_items(word: u128) -> Result<Vec<Item>, Refused> {
+    let fd = tanh_function(word);
+    let predicates = super::context::stand_ins(&fd).unwrap();
+    let mut dec70 = Decoder::new(70);
+    super::function::translate_function(
+        &mut dec70,
+        &fd,
+        &predicates,
+        &HashMap::new(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(4),
+        5,
+        None,
+        HashMap::new(),
+        HashMap::new(),
+        false,
+        false,
+        &HashMap::new(),
+        None,
+    )
+    .map(|result| result.items)
+}
+
+/// Turing's `MUFU.TANH` becomes the PTX path's tanh arithmetic: times 2 log2 e, exp, plus one,
+/// reciprocal, times -2, plus one. The temporary waits on each MUFU by its scoreboard, and a
+/// last MUFU signals the source's scoreboard after the destination is written.
+#[test]
+fn a_turing_tanh_is_exp2_and_reciprocal() {
+    use crate::generated::fields::{OP_DST_WR_SB, OP_MUFUOP, OP_PG, OP_RA, OP_RB, OP_RD, OP_REQ_BIT_SET, OP_SB, OP_SC};
+    let items = translate_tanh_to_items(small_tanh()).expect("a translation");
+    assert_eq!(
+        items.iter().map(|item| item.what).collect::<Vec<_>>(),
+        [
+            "tanh: times 2 log2 e",
+            "tanh: exp 2x",
+            "tanh: exp 2x plus one",
+            "tanh: reciprocal",
+            "tanh: twice, negated",
+            "tanh: one more",
+            "tanh: say the result is there",
+            "same",
+        ]
+    );
+    let mut dec70 = Decoder::new(70);
+    let mut d = |k: usize| dec70.decode(items[k].word).expect("sm_70");
+    let first = d(0);
+    assert_eq!((first.op_or(OP_RD, 255), first.op_or(OP_RA, 255)), (4, 3));
+    assert_eq!(first.op_or(OP_SB, 0), 0x4038AA3B);
+    assert_eq!(
+        first.op_or(OP_REQ_BIT_SET, 0),
+        (TANH_WORD >> 116) as u32 & 63,
+        "the source's wait"
+    );
+    assert_eq!((d(1).op_or(OP_RD, 255), d(1).op_or(OP_MUFUOP, 0)), (4, 2), "EX2");
+    assert_eq!(d(1).op_or(OP_DST_WR_SB, 7), 4, "arrives on the translation's board");
+    assert_eq!(d(2).op_or(OP_SC, 0), 0x3F800000);
+    assert_eq!(d(2).op_or(OP_REQ_BIT_SET, 0), 1 << 4, "waits for the EX2");
+    assert_eq!(d(3).op_or(OP_MUFUOP, 0), 4, "RCP");
+    assert_eq!(d(4).op_or(OP_SB, 0), 0xC0000000);
+    assert_eq!((d(5).op_or(OP_RD, 255), d(5).op_or(OP_RA, 255)), (2, 4));
+    assert_eq!(d(5).op_or(OP_PG, 7), 7);
+    assert_eq!(d(6).op_or(OP_MUFUOP, 0), 4);
+    assert_eq!(
+        (d(6).op_or(OP_RB, 255), d(6).op_or(OP_DST_WR_SB, 7)),
+        (2, 1),
+        "the source's scoreboard"
+    );
+    let _ = OP_RB;
+}
+
+/// A guarded `MUFU.TANH` computes the steps unguarded and writes the destination under the
+/// instruction's guard; the step that signals the scoreboard is not guarded.
+#[test]
+fn a_guarded_turing_tanh_keeps_its_guard() {
+    use crate::generated::fields::{OP_PG, OP_PG_AT_NOT};
+    for (pg, pg_not) in [(0u64, 0u64), (2, 1)] {
+        let mut word = with_operand(small_tanh(), OP_PG, pg);
+        word = with_operand(word, OP_PG_AT_NOT, pg_not);
+        let items = translate_tanh_to_items(word).expect("a translation");
+        let mut dec70 = Decoder::new(70);
+        let last = dec70.decode(items[5].word).expect("sm_70");
+        assert_eq!(last.op_or(OP_PG, 7), pg as u32, "the guard of the instruction");
+        assert_eq!(last.op_or(OP_PG_AT_NOT, 0), pg_not as u32, "and its polarity");
+        let say = dec70.decode(items[6].word).expect("sm_70");
+        assert_eq!(say.op_or(OP_PG, 7), 7, "the scoreboard step is not guarded");
+    }
+}

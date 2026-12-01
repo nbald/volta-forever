@@ -209,11 +209,15 @@ pub(super) fn parse_function(
     // product, four values made of the lane are computed there too (`kept`), and four
     // registers keep the elements of B that the last product gathered.
     // Turing's F2FP converts its high half in a register of its own (the pool's first one when
-    // the function has a pool), which is placed with the scratch registers.
+    // the function has a pool), which is placed with the scratch registers. Turing's MUFU.TANH
+    // keeps its intermediate in one too.
     let needs_f2fp_temp = src.iter().any(|d| d.name == "f2fp__RRR" && d.op_or(OP_RA, 255) != 255);
+    let needs_tanh_temp = src
+        .iter()
+        .any(|d| d.name == "mufu__RRR_RR" && d.op_or(OP_MUFUOP, 0) == 9);
     let scratch_need = if needs_lane {
         MATRIX_SCRATCH
-    } else if needs_f2fp_temp && !needs_pool {
+    } else if (needs_f2fp_temp || needs_tanh_temp) && !needs_pool {
         1
     } else {
         0

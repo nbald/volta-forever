@@ -577,7 +577,8 @@ class Function:
         self.has_product = any(d.c.name == 'hmma_x8_' for d in self.src)
         self.product_count = sum(1 for d in self.src if d.c.name == 'hmma_x8_')
         self.scratch_need = MATRIX_SCRATCH if self.needs_lane else (
-            1 if any(d.c.name == 'f2fp__RRR' and d.ops.get('Ra', 255) != 255 for d in self.src)
+            1 if (any(d.c.name == 'f2fp__RRR' and d.ops.get('Ra', 255) != 255 for d in self.src)
+                  or any(d.c.name == 'mufu__RRR_RR' and d.ops.get('mufuop') == 9 for d in self.src))
             and not self.needs_pool else 0)
         self.q = None                               # the plan of pairs on whole rows (`plan_pairs`)
         self.borrow = None                          # the registers of its own that the translation may take (`Borrowed`)
@@ -1248,7 +1249,7 @@ class Function:
             except Refused:
                 # No pool: the high half is converted in the scratch register placed for it
                 # (one per function, not one for each conversion: they do not overlap).
-                upper = self.scratch()
+                upper = self.scratch(1)
         def convert(dest, source, guarded, what):
             word = self.mc.assemble('f2f_f32_downconvert__RRR_RRR', Rd=dest, Rb=source,
                                     **{'dstfmt.srcfmt': 'F16.F32'}, **(guard if guarded else {}))
@@ -1261,6 +1262,36 @@ class Function:
         permute = self.mc.assemble('prmt__RuIR_RIR', Rd=rd, Ra=rd, Sb=0x5410, Rc=upper, **guard)
         permute = (permute & ~(7 << WRITE_BARRIER)) | ((d.word >> WRITE_BARRIER) & 7) << WRITE_BARRIER
         new.append(Item(permute, i, 'f2fp: pack halves'))
+        return new
+
+    def tanh(self, i, d, guard):
+        """Turing's MUFU.TANH Rd, Rb: sm_70 has no tanh. The lowering is the one the PTX path uses
+        for tanh.approx.f32: tanh(x) = 1 - 2/(exp(2x) + 1), from MUFU.EX2 and MUFU.RCP, through one
+        register of the translation. Each step waits on the previous one by its scoreboard; the
+        last step, a MUFU, signals the source's scoreboard after the destination is written."""
+        ops = d.ops
+        rd, x = ops['Rd'], ops['Rb']
+        src_wait = ops.get('req_bit_set', 0)
+        board = ops.get('dst_wr_sb', 7)
+        try:
+            t = self.pool(1)
+        except Refused:
+            t = self.scratch(1)
+        if t == rd:
+            t = self.take(1, 'no scratch register apart from the destination of a MUFU.TANH')
+        def step(name, what, **kw):
+            return Item(self.mc.assemble(name, **kw), i, what)
+        wait = 1 << ARRIVES
+        new = [
+            step('fmul__RIR_RI', 'tanh: times 2 log2 e', Rd=t, Ra=x, Sb=0x4038AA3B, req_bit_set=src_wait),
+            step('mufu__RRR_RR', 'tanh: exp 2x', Rd=t, Rb=t, mufuop='EX2', dst_wr_sb=ARRIVES),
+            step('fadd__RRI_RI', 'tanh: exp 2x plus one', Rd=t, Ra=t, Sc=0x3F800000, req_bit_set=wait),
+            step('mufu__RRR_RR', 'tanh: reciprocal', Rd=t, Rb=t, mufuop='RCP', dst_wr_sb=ARRIVES),
+            step('fmul__RIR_RI', 'tanh: twice, negated', Rd=t, Ra=t, Sb=0xC0000000, req_bit_set=wait),
+            step('fadd__RRI_RI', 'tanh: one more', Rd=rd, Ra=t, Sc=0x3F800000, **guard),
+        ]
+        if board != 7:
+            new.append(step('mufu__RRR_RR', 'tanh: say the result is there', Rd=t, Rb=rd, mufuop='RCP', dst_wr_sb=board))
         return new
 
     def bf16_pack(self, i, d):
@@ -1341,16 +1372,17 @@ class Function:
             return self._lane_taken[self.at]
         raise Refused('a sequence that goes by the lane in a function that was not given a register for it')
 
-    def scratch(self):
-        """The first of the registers that the sequence of a matrix instruction computes into
-        (`MATRIX_SCRATCH` of them). Like the pool, they hold nothing from one sequence to the
-        next: a sequence ends when every instruction of it that reads late has read
-        (`matrix_load`). At level 3: that many in a row from an even one, at the instruction."""
+    def scratch(self, width=MATRIX_SCRATCH):
+        """The first of the `width` registers that a sequence computes into (`MATRIX_SCRATCH` for a
+        matrix instruction, one for the high half of an F2FP or the temporary of a MUFU.TANH). Like
+        the pool, they hold nothing from one sequence to the next: a sequence ends when every
+        instruction of it that reads late has read (`matrix_load`). At level 3: `width` in a row
+        from an even one when there is more than one, at the instruction."""
         if self.matrix_at is not None:
             return self.matrix_at
         if self.borrow is not None and self.borrow.everything:
             if self.at not in self._scratch_taken:
-                self._scratch_taken[self.at] = self.take(MATRIX_SCRATCH)
+                self._scratch_taken[self.at] = self.take(width)
             return self._scratch_taken[self.at]
         raise Refused('a sequence that needs registers of its own in a function that was not given them')
 
@@ -1553,6 +1585,8 @@ class Function:
         wait = w & (63 << WAIT)
         if name == 'f2fp__RRR':
             return self.f2fp_f16(i, d, guard)
+        if name == 'mufu__RRR_RR' and ops.get('mufuop') == 9:
+            return self.tanh(i, d, guard)
         if name in ('ldsm__sImmOffset', 'ldsm__URsIR'):
             if self.q is not None and i in self.q.loads:
                 return self.whole_rows(i, d, guard, wait)

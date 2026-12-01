@@ -5243,6 +5243,54 @@ def main():
                         kinds['(conversions) Turing packed f32 to f16'] += 1
                 if not ok:
                     say(new, old, 'F2FP', 'not two conversions and a PRMT that packs their halves')
+            elif whats[0].startswith('tanh: ') and set(whats) <= {
+                    'tanh: times 2 log2 e', 'tanh: exp 2x', 'tanh: exp 2x plus one',
+                    'tanh: reciprocal', 'tanh: twice, negated', 'tanh: one more',
+                    'tanh: say the result is there'}:
+                # Turing's MUFU.TANH: tanh(x) = 1 - 2/(exp(2x) + 1), from MUFU.EX2 and
+                # MUFU.RCP, through one register of the translation, as the PTX path lowers
+                # tanh.approx.f32. The last step is a MUFU so that it can signal the source's
+                # scoreboard after the destination is written.
+                six = ['tanh: times 2 log2 e', 'tanh: exp 2x', 'tanh: exp 2x plus one',
+                       'tanh: reciprocal', 'tanh: twice, negated', 'tanh: one more']
+                m = re.match(r'(@!?P\d )?MUFU\.TANH (R\d+), (R\d+)$', unreused(source))
+                ok = (bool(m) and len(got) == len(whats)
+                      and (whats == six or whats == six + ['tanh: say the result is there']))
+                if ok:
+                    guard, rd, x = m.group(1) or '', m.group(2), m.group(3)
+                    def f32(text):
+                        try:
+                            return struct.unpack('<I', struct.pack('<f', float(text)))[0]
+                        except ValueError:
+                            return None
+                    p = re.match(r'FMUL (R\d+), (R\d+), (\S+)$', got[0])
+                    ok = (bool(p) and p.group(2) == x and f32(p.group(3)) == 0x4038AA3B)
+                    t = p.group(1) if p else None
+                    q = re.match(r'MUFU\.EX2 (R\d+), (R\d+)$', got[1])
+                    ok = ok and bool(q) and q.group(1) == t and q.group(2) == t
+                    q = re.match(r'FADD (R\d+), (R\d+), (\S+)$', got[2])
+                    ok = ok and bool(q) and q.group(1) == t and q.group(2) == t and f32(q.group(3)) == 0x3F800000
+                    q = re.match(r'MUFU\.RCP (R\d+), (R\d+)$', got[3])
+                    ok = ok and bool(q) and q.group(1) == t and q.group(2) == t
+                    q = re.match(r'FMUL (R\d+), (R\d+), (\S+)$', got[4])
+                    ok = ok and bool(q) and q.group(1) == t and q.group(2) == t and f32(q.group(3)) == 0xC0000000
+                    q = re.match(r'(@!?P\d )?FADD (R\d+), (R\d+), (\S+)$', got[5])
+                    ok = (ok and bool(q) and (q.group(1) or '') == guard and q.group(2) == rd
+                          and q.group(3) == t and f32(q.group(4)) == 0x3F800000)
+                    if ok and len(got) == 7:
+                        q = re.match(r'MUFU\.RCP (R\d+), (R\d+)$', got[6])
+                        ok = bool(q) and q.group(1) == t and q.group(2) == rd
+                    if ok:
+                        rn = int(t[1:])
+                        ok = rn > highest or rn >= 2
+                        if rn <= highest and rn >= 2:
+                            borrowed_regs.add(rn)
+                        elif rn > highest:
+                            scratch.add(t)
+                    if ok:
+                        kinds['(emulations) Turing tanh'] += 1
+                if not ok:
+                    say(new, old, 'tanh', 'not exp then reciprocal, one minus twice it, through one register')
             elif whats[0] == 'kept: low':
                 # ---- Level-3 matrix product: everything taken at the instruction ----
                 # The lane was already stripped; its per-instruction register is in `per_inst_lane`.

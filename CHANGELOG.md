@@ -4,6 +4,16 @@
 
 ### Fixed
 
+- Turing's `MUFU.TANH` (tanh of one f32), which sm_70 has no instruction for, is translated
+  to the arithmetic the PTX lowering of `tanh.approx.f32` already uses — `FMUL` by `2*log2(e)`,
+  `MUFU.EX2`, `FADD` one, `MUFU.RCP`, `FMUL` by -2, `FADD` one — in one register, with each
+  `MUFU` naming a scoreboard the next step waits for and a last `MUFU.RCP` signalling the
+  source's scoreboard after the destination is written (a fixed-latency add cannot). On a V100
+  the translation is at most `1.9e-7` from the true tanh over 2,048 inputs from -100 to 100,
+  where the hardware's own `MUFU.TANH` on an RTX 3060 is at most `6.8e-6` (`docs/emulations.md`).
+  The validator learned the sequence and the control `tanh_without_reciprocal` is objected to;
+  a checked-in `k_tanh.sm75.cubin` makes it live. The CUDA 13.5 cuBLAS image's two CUTLASS GELU
+  kernels now pass the `MUFU` they were refused for and are refused for registers (`LIMITS.md`).
 - The CUDA 13.5 cuBLAS half GEMM runs on a V100 without the CUDA 12.9 forwarder: the kernel
   cuBLAS selects (`turing_fp16_s1688gemm_fp16_128x256_ldg8_relu_f2f_stages_32x1_nn`) translates
   and runs, and all 65,536 outputs of the probe's 256×256 GEMM are the CPU reference's

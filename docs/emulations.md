@@ -888,6 +888,18 @@ the bits of a NaN from these two instructions was not measured. Of the tensor-co
 the machine-code translator handles Turing's matrix load and product on halves; a function
 with `IMMA` or `MOVM` is refused.
 
+Turing's `MUFU.TANH Rd, Rb` is tanh of one f32, which sm_70 has no instruction for. It becomes
+the arithmetic the PTX lowering of `tanh.approx.f32` already uses, in one register of the
+translation: `FMUL t, x, 2*log2(e)` (`0x4038aa3b`), `MUFU.EX2 t, t`, `FADD t, t, 1`,
+`MUFU.RCP t, t`, `FMUL t, t, -2`, and `FADD Rd, t, 1` under the instruction's guard. Each
+`MUFU` names a scoreboard the next step waits for; the last step is a `MUFU.RCP` of no use,
+because a fixed-latency add cannot signal the scoreboard the source named, and it must be
+signalled after the destination is written. On a V100, the translation of a kernel that does
+one `tanh` gives, over 2,048 inputs from -100 to 100, at most `1.9e-7` from the true tanh; the
+hardware's own `MUFU.TANH` on an RTX 3060 is at most `6.8e-6` from it (605 of the 2,048 are the
+same bits). The `MUFU` of the two CUTLASS GELU kernels of the CUDA 13.5 cuBLAS image is thus
+translated; they are then refused for registers (`LIMITS.md`).
+
 The mechanism of the translator (register allocation, timing rules, what is refused, the
 two implementations) is described in `docs/translator.md`.
 

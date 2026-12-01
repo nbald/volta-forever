@@ -582,6 +582,7 @@ def patched(control):
         Function.kept_for_rows, Function.whole_rows, Function.half_of_pair, Function.converted, Function.accompanied)
     given_back = Function.given_back
     f2fp_f16, ldg_without_hints = Function.f2fp_f16, Function.ldg_without_hints
+    tanh = Function.tanh
 
     def f2fp_without_pack(self, i, d, guard):
         """The packed conversion without the instruction that packs the halves: the high half
@@ -593,6 +594,11 @@ def patched(control):
         """A zero-filled load without the MOVs that zero it where its predicate does not hold:
         what is out of range is loaded. The validator's rule for the sequence must object."""
         return [item for item in ldg_without_hints(self, i, d) if item.what != 'zero fill: zeros elsewhere']
+
+    def tanh_without_reciprocal(self, i, d, guard):
+        """The tanh lowering without the reciprocal step: exp(2x) + 1, never inverted. The
+        validator's rule for the sequence must object."""
+        return [item for item in tanh(self, i, d, guard) if item.what != 'tanh: reciprocal']
 
     NOP = 0x000fc000000000000000000000007918
 
@@ -1356,6 +1362,7 @@ def patched(control):
         'lepc_beside_call': {'return_addresses': lepc_beside_call},
         'f2fp_without_pack': {'f2fp_f16': f2fp_without_pack},
         'ldg_missing_zeros': {'ldg_without_hints': ldg_missing_zeros},
+        'tanh_without_reciprocal': {'tanh': tanh_without_reciprocal},
         'unsaved': {'stand_ins': unsaved},
         'blind': {'liveness': blind},
         'cut': {'liveness': cut},
@@ -1858,7 +1865,7 @@ CONTROLS = ['as it is', 'unsaved', 'blind', 'cut', 'masks', 'nowait', 'late_rule
 # (Pnz) and an F2FP, both in k_half.sm75.cubin (make_half_cubin.py), as the CUDA 13.5 cuBLAS
 # half kernels have them. tests/sass/controls.sh runs them in its default pass (they change
 # nothing on the cubins that have neither encoding); they can also be run by name with `-c`.
-HALF_CONTROLS = ['f2fp_without_pack', 'ldg_missing_zeros']
+HALF_CONTROLS = ['f2fp_without_pack', 'ldg_missing_zeros', 'tanh_without_reciprocal']
 # A direct call whose return address is the program counter of the LEPC immediately before it
 # (NVIDIA's libraries have such calls): the k_lepc cubins of tests/kernels/translate (made by
 # make_lepc_cubin.py) carry the pair and the cases that are not one, so these run in the passes of
@@ -2017,7 +2024,7 @@ def run(mc, control, path, out_dir, untouched, validated=True):
     """(problems validate.py finds, its first objection) for one cubin; (None, '') when the control
     changed nothing in its translation, which `untouched` holds by path. (`validated` false: the
     translation as it is is kept there and not validated.)"""
-    originals = {name: getattr(Function, name) for name in ('stand_ins', 'liveness', 'late', 'schedule', 'return_addresses', 'callee_returns_through_lepc', 'lepc_premise', 'matrix_load', 'matrix_product', 'kept', 'kept_gathering', 'given_back', 'all_predicates', 'waits_for', 'masked', 'translate', 'one', 'f2fp_f16', 'ldg_without_hints',
+    originals = {name: getattr(Function, name) for name in ('stand_ins', 'liveness', 'late', 'schedule', 'return_addresses', 'callee_returns_through_lepc', 'lepc_premise', 'matrix_load', 'matrix_product', 'kept', 'kept_gathering', 'given_back', 'all_predicates', 'waits_for', 'masked', 'translate', 'one', 'f2fp_f16', 'ldg_without_hints', 'tanh',
                                                              'kept_for_rows', 'whole_rows', 'half_of_pair', 'converted', 'accompanied',
                                                              'from_memory', 'to_memory', 'frame_top', 'load_word', 'store_word', 'read_back')}
     for name, replacement in patched(control).items():

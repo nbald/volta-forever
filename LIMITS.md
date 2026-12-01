@@ -334,8 +334,10 @@ kernels are refused: the `128x128` variants of
 `turing_fp16_s1688gemm_fp16_128x128_ldg8_{f2f,relu_f2f}_{nn,tn,tt}`, whose level-3 translation
 finds no 8 registers in a row for a matrix load even with those above the program's own. cuBLAS
 did not ask for them for the tested shapes; another shape may. Two CUTLASS GELU kernels of the
-same image (`cutlass_75_tensorop_f16_s1688gemm_gelu_f16_64x64_nn_align8` and its `dgelu`) are
-refused for `MUFU` (`no translation for mufu__RRR_RR`); the GEMM does not use them.
+same image (`cutlass_75_tensorop_f16_s1688gemm_gelu_f16_64x64_nn_align8` and its `dgelu`) used
+to be refused for `MUFU` (`no translation for mufu__RRR_RR`); with `MUFU.TANH` emulated
+(`docs/emulations.md`) they now pass it and are refused for registers. The GEMM does not use
+them.
 
 ## Kernels launched from a second translation
 

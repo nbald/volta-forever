@@ -513,3 +513,5 @@ pub const OP_SCO: u16 = 7;
 pub const OP_RELU: u16 = 116;
 pub const OP_MERGE: u16 = 117;
 pub const OP_RNDMODE: u16 = 118;
+pub const OP_MUFUOP: u16 = 129;
+pub const OP_REQ_BIT_SET: u16 = 14;
