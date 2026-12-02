@@ -2674,3 +2674,16 @@ fn the_immediate_form_of_uflo_is_translated_in_a_whole_kernel() {
         }
     }
 }
+
+#[test]
+fn target_sm_tags_cubin_for_70_and_72() {
+    let input = include_bytes!("../../../../tests/kernels/translate/k_fence.sm75.cubin");
+    for target_sm in [70u32, 72u32] {
+        let opts = Options {
+            target_sm,
+            ..Options::default()
+        };
+        let out = translate_with_options(input, false, &opts).unwrap();
+        assert_eq!(out.bytes[0x30] as u32, target_sm);
+    }
+}

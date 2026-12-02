@@ -594,12 +594,23 @@ impl Policy {
         if std::env::var("VF_REPORTED_TRAPS").as_deref() == Ok("0") {
             self.lowering.reported_traps = false;
         }
+        if let Ok(value) = std::env::var("VF_DEVICE_SM")
+            && let Ok(sm) = value.trim().parse::<u32>()
+            && matches!(sm, 70 | 72)
+        {
+            self.device_sm = sm;
+        }
         self
     }
 
-    /// Machine code for `sm` runs on the device: same major version, minor version not above.
+    /// Machine code for `sm` runs on the device unmodified.
+    /// Xavier (sm_72) R36 nvgpu rejects ELF `e_flags` tagged sm_70, so only exact sm_72 runs unmodified there.
     fn runs(&self, sm: u32) -> bool {
-        sm / 10 == self.device_sm / 10 && sm <= self.device_sm
+        if self.device_sm == 72 {
+            sm == 72
+        } else {
+            sm / 10 == self.device_sm / 10 && sm <= self.device_sm
+        }
     }
 
     fn jit_accepts(&self, entry: &Entry<'_>) -> bool {
@@ -656,7 +667,7 @@ impl Policy {
         } else {
             vf_ptx::lower_to_volta_with(text, self.lowering)
         };
-        if self.device_sm == 70 {
+        if matches!(self.device_sm, 70 | 72) {
             vf_ptx::division::specialize(&mut lowered);
         }
         vf_ptx::retarget(&mut lowered, self.ptx_max, self.device_sm);
@@ -703,7 +714,7 @@ impl Policy {
     }
 
     fn translatable(&self, sm: u32) -> bool {
-        self.translate != Translate::Never && self.device_sm == 70 && matches!(sm, 75 | 80)
+        self.translate != Translate::Never && matches!(self.device_sm, 70 | 72) && matches!(sm, 75 | 80)
     }
 
     /// Translate one image of the selected architecture into machine code for the device.
@@ -716,6 +727,7 @@ impl Policy {
             pairs: self.pairs,
             aligned_rows: self.lowering.aligned_rows,
             borrow: self.borrow,
+            target_sm: self.device_sm,
         };
         let translated = vf_sass::translate::translate_with_options(cubin, false, &opts)?;
         let (mut refused, mut emulated) = (Vec::new(), Vec::new());
@@ -760,7 +772,7 @@ impl Policy {
             Some(sm) if self.runs(sm) => Adapted::unchanged(Outcome::Native),
             // Ampere images with retained PTX already run through the PTX lowerer.
             Some(80)
-                if self.device_sm == 70
+                if matches!(self.device_sm, 70 | 72)
                     && self.translate == Translate::WithoutPtx
                     && let Some((text, _)) = embedded_ptx(cubin, 80) =>
             {
@@ -3645,5 +3657,22 @@ mod tests {
         ));
         force.make_safe();
         assert_eq!(force.adapt_fatbin(&native).unwrap().outcome, Outcome::Native);
+    }
+
+    #[test]
+    fn device_sm_72_tags_cubins_and_requires_exact_sm() {
+        let xavier = Policy {
+            device_sm: 72,
+            ..Policy::default()
+        };
+        assert!(!xavier.runs(70));
+        assert!(xavier.runs(72));
+        assert!(Policy::default().runs(70));
+
+        let fat = fatbin::parse(ELF70_ELF75_PTX70).unwrap();
+        let default_adapted = Policy::default().adapt_cubin(fat.entries[1].stored);
+        assert_eq!(fatbin::cubin_sm(default_adapted.image.as_deref().unwrap()), Some(70));
+        let xavier_adapted = xavier.adapt_cubin(fat.entries[1].stored);
+        assert_eq!(fatbin::cubin_sm(xavier_adapted.image.as_deref().unwrap()), Some(72));
     }
 }

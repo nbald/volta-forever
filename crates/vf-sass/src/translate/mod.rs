@@ -326,6 +326,8 @@ pub struct Options {
     /// its registers taken at the instruction). 8: level 3 first for every kernel, for tests.
     /// 9: try to preserve the source kernel’s register-limited maximum CTA size on GV100.
     pub borrow: u32,
+    /// Target Volta SM architecture encoded in the output cubin `e_flags` (70 for V100, 72 for Xavier).
+    pub target_sm: u32,
 }
 
 /// The value of `Options::borrow` when nothing says otherwise (`VF_BORROW` unset or empty).
@@ -342,12 +344,13 @@ impl Default for Options {
             pairs: true,
             aligned_rows: true,
             borrow: BORROW_DEFAULT,
+            target_sm: 70,
         }
     }
 }
 
 impl Options {
-    /// Read `VF_PAIRS`, `VF_ALIGNED_ROWS` and `VF_BORROW` from the environment.
+    /// Read `VF_PAIRS`, `VF_ALIGNED_ROWS`, `VF_BORROW` and `VF_DEVICE_SM` from the environment.
     pub fn from_environment() -> Self {
         let mut opts = Self::default();
         if let Ok(v) = std::env::var("VF_PAIRS") {
@@ -357,6 +360,12 @@ impl Options {
             opts.aligned_rows = v != "0";
         }
         opts.borrow = borrow_from(std::env::var("VF_BORROW").ok().as_deref());
+        if let Ok(v) = std::env::var("VF_DEVICE_SM")
+            && let Ok(sm) = v.trim().parse::<u32>()
+            && matches!(sm, 70 | 72)
+        {
+            opts.target_sm = sm;
+        }
         opts
     }
 }

@@ -1,5 +1,11 @@
 # Changes
 
+## Unreleased
+
+### Added
+
+- `vf-sass`, `vf-adapt`, and `reference/translate.py`: parameterize the target Volta SM (`Options::target_sm`, `VF_DEVICE_SM`) so `sm_70` remains the default for V100 while `sm_72` can be targeted for Jetson AGX Xavier (GV11B).
+
 ## 0.1.7 (2026-12-01)
 
 ### Fixed

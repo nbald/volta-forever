@@ -1239,12 +1239,17 @@ pub(super) fn translate_with_threads(
         }
     }
 
-    // Retag as sm_70
+    // Retag as target Volta SM (70 for V100, 72 for Xavier).
+    let target_sm = opts.target_sm.clamp(70, 79);
     if e.header[7] == 0x41 {
         e.header[7] = 0x33;
         e.header[8] = 7;
         e.header[0x14..0x18].copy_from_slice(&0x80u32.to_le_bytes());
-        let elf_flags = (u32::from(arch) << 16) | 0x0500 | 70;
+        // Machine code for target Volta SM (70 or 72) that still says it was compiled for the architecture 7.5
+        // (what `cudaFuncGetAttributes` gives as `ptxVersion`): a program chooses by it among what it
+        // was built with (the algorithms of Thrust and CUB answer "invalid device function" to an
+        // architecture below the lowest of theirs), and it was built for nothing below.
+        let elf_flags = (u32::from(arch) << 16) | 0x0500 | target_sm;
         e.header[0x30..0x34].copy_from_slice(&elf_flags.to_le_bytes());
         for s in &mut e.sections {
             if s.name == ".note.nv.tkinfo" || s.name == ".note.nv.cuinfo" {
@@ -1256,7 +1261,7 @@ pub(super) fn translate_with_threads(
             }
         }
     } else {
-        e.header[0x30] = 70;
+        e.header[0x30] = target_sm as u8;
     }
 
     let ordered_report: Vec<FunctionReport> = texts

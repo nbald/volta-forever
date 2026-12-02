@@ -225,6 +225,8 @@ def tables_of(data):
 # 8: level 3 first for EVERY kernel, products included, for tests (as 3 is today without products).
 BORROW_DEFAULT = 7
 BORROW = int(os.environ.get('VF_BORROW') or BORROW_DEFAULT)   # (unset or empty: the default; 0: off)
+_raw_device_sm = os.environ.get('VF_DEVICE_SM', '').strip()
+TARGET_SM = int(_raw_device_sm) if _raw_device_sm in ('70', '72') else 70
 
 
 def stack_top(d):
@@ -2860,8 +2862,8 @@ def assembler_helper(e, symbols, index):
             base <= start and start + size <= base + length)
 
 
-def translate(data, mc=None, listing=None, lives=None):
-    """The sm_70 cubin for the sm_75 cubin `data`, and a report: {function: None or why it was refused}.
+def translate(data, mc=None, listing=None, lives=None, target_sm=None):
+    """The Volta (sm_70 default, or sm_72) cubin for the sm_75/sm_80 cubin `data`, and a report: {function: None or why it was refused}.
     `listing`, a list, gets one row for each instruction of the result (function, new offset, old
     offset, what was done); `lives`, a list, one for each life of a uniform predicate (function,
     uniform predicate, the ordinary one that stands for it, whether that one is saved around the
@@ -3414,22 +3416,24 @@ def translate(data, mc=None, listing=None, lives=None):
     for symbol in frames:
         if not {(symbol, 0x11), (symbol, 0x12)} <= raised:
             raise ValueError('a frame was added to a function that has no frame attributes to raise')
-    # The file is machine code for sm_70, in the format the driver's CUDA 12 side knows. It still
+    # The file is machine code for the target Volta SM (70 for V100, 72 for Xavier), in the format
+    # the driver's CUDA 12 side knows. It still
     # says that it was compiled for the architecture 7.5 (what `cudaFuncGetAttributes` gives as
     # `ptxVersion`): a program chooses by it among what it was built with (the algorithms of
     # Thrust and CUB answer "invalid device function" to an architecture below the lowest of
     # theirs), and it was built for nothing below.
+    target_sm = max(70, min(79, int(TARGET_SM if target_sm is None else target_sm)))
     if e.header[7] == 0x41:
         e.header[7], e.header[8] = 0x33, 7
         e.header[0x14:0x18] = struct.pack('<I', 0x80)
-        e.header[0x30:0x34] = struct.pack('<I', (arch << 16) | 0x0500 | 70)
+        e.header[0x30:0x34] = struct.pack('<I', (arch << 16) | 0x0500 | target_sm)
         for s in e.sections:
             if s.name in ('.note.nv.tkinfo', '.note.nv.cuinfo'):
                 s.type, s.data, s.size = 0, b'', 0
             elif s.name.startswith('.nv.info'):
                 s.data = without(s.data, (0x5f, 0x66))
     else:
-        e.header[0x30] = 70
+        e.header[0x30] = target_sm
     return e.write(), report
 
 
