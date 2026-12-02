@@ -1863,8 +1863,10 @@ CONTROLS = ['as it is', 'unsaved', 'blind', 'cut', 'masks', 'nowait', 'late_rule
 
 # Encodings of sm_75 that compilers of the repository do not write: a Turing zero-fill load
 # (Pnz) and an F2FP, both in k_half.sm75.cubin (make_half_cubin.py), as the CUDA 13.5 cuBLAS
-# half kernels have them. tests/sass/controls.sh runs them in its default pass (they change
-# nothing on the cubins that have neither encoding); they can also be run by name with `-c`.
+# half kernels have them; and MUFU.TANH, in k_tanh.sm75.cubin (from k_tanh.ptx), whose lowering
+# is in the CUDA 13.5 image's CUTLASS GELU kernels. tests/sass/controls.sh runs them in its
+# default pass (they change nothing on the cubins that have none of the encodings); they can also
+# be run by name with `-c`.
 HALF_CONTROLS = ['f2fp_without_pack', 'ldg_missing_zeros', 'tanh_without_reciprocal']
 # A direct call whose return address is the program counter of the LEPC immediately before it
 # (NVIDIA's libraries have such calls): the k_lepc cubins of tests/kernels/translate (made by

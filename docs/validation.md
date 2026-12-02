@@ -783,12 +783,13 @@ control was written for: a fault often breaks more than one rule.)
 | `lepc_guarded` | A `LEPC` under a guard is taken as the call's return address (as at 8e6fce7): `k_lepc.guarded-lepc` | default: 1 of 1 |
 | `lepc_beside_call` | A `LEPC` before a direct call that is not a pair is let be, and the call is translated as an ordinary one (as until 8e6fce7): `k_lepc.beside-call`, which stores the `LEPC`'s number | default: 3 of 3 |
 
-**Turing's zero-fill loads and packed conversions (2)**
+**Turing's zero-fill loads, packed conversions and tanh (3)**
 
 | Control | What is made wrong | Objected to (cubins objected to, of those it changes) |
 |---|---|---|
 | `f2fp_without_pack` | The packed f32-to-f16 conversion without the `PRMT` that packs the halves (the high half is converted and never read): `k_half.sm75.cubin` | default: 1 of 1 |
 | `ldg_missing_zeros` | A zero-filled load without the `MOV`s of `RZ` into its destinations under the complement of its predicate: what is out of range is loaded, `k_half.sm75.cubin` | default: 1 of 1 |
+| `tanh_without_reciprocal` | Turing's `MUFU.TANH` lowered without the reciprocal step (`exp(2x) + 1`, never inverted): `k_tanh.sm75.cubin` | default: 1 of 1 |
 
 **What changes nothing.** `boardless` and `unmasked` each need a predicate that the translation
 saves right after an instruction that writes it in a particular way (on a scoreboard; by an
