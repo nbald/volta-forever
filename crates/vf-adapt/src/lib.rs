@@ -1014,6 +1014,22 @@ impl Policy {
         }
     }
 
+    /// Whether `adapt_fatbin` should prefer translating machine code over retargeting PTX.
+    ///
+    /// Multi-architecture binaries (such as libraries built with `sm_75 ... sm_120+PTX`) emit
+    /// machine code for every supported target and PTX only for the highest target for forward
+    /// compatibility. That PTX was compiled with `__CUDA_ARCH__` set to the later generation, so
+    /// kernels guarded for earlier generations are compiled into stubs there. When the program is
+    /// told an earlier generation than the PTX and translatable machine code exists at or below
+    /// what the program is told, translating that machine code matches what the program dispatches.
+    fn prefer_machine_over_ptx(&self, ptx_sm: u32, machine_sm: Option<u32>) -> bool {
+        let Some(machine) = machine_sm else {
+            return false;
+        };
+        let told = self.told_sm.unwrap_or(TRANSLATED_FROM);
+        ptx_sm / 10 > told / 10 && machine <= told
+    }
+
     /// The architecture of the code that `adapt_fatbin` gives for `fat`: of the PTX that it
     /// retargets (an entry, or what the cubins of a later target retain, compressed or not) or of
     /// the machine code that it translates; `None` when it takes code that runs on the device, or
@@ -1030,7 +1046,9 @@ impl Policy {
         if self.translate == Translate::First && machine.is_some() {
             return machine;
         }
-        if let Some(sm) = self.source_of(fat, KIND_PTX) {
+        if let Some(sm) = self.source_of(fat, KIND_PTX)
+            && !self.prefer_machine_over_ptx(sm, machine)
+        {
             return Some(sm);
         }
         // The cubins of `sm` all retain their PTX (`retarget_fatbin`).
@@ -1163,16 +1181,23 @@ impl Policy {
         {
             return Ok(adapted);
         }
-        let (kind, source) = if let Some(source) = self.source_of(fat, KIND_PTX) {
+        let ptx = self.source_of(fat, KIND_PTX);
+        let (kind, source) = if let Some(source) = ptx
+            && !self.prefer_machine_over_ptx(source, self.machine_source(fat))
+        {
             (KIND_PTX, source)
         } else {
             if let Some(adapted) = self.translate_fatbin(fat)? {
                 return Ok(adapted);
             }
-            let Some(source) = self.source_of(fat, KIND_ELF) else {
-                return Ok(Adapted::unchanged(Outcome::Unknown));
-            };
-            (KIND_ELF, source)
+            if let Some(source) = ptx {
+                (KIND_PTX, source)
+            } else {
+                let Some(source) = self.source_of(fat, KIND_ELF) else {
+                    return Ok(Adapted::unchanged(Outcome::Unknown));
+                };
+                (KIND_ELF, source)
+            }
         };
         self.retarget_fatbin(fat, kind, source)
     }
@@ -2120,6 +2145,69 @@ mod tests {
         assert_eq!(capability_sm("12.1"), Some(121));
         assert_eq!(capability_sm("8"), None);
         assert_eq!(capability_sm("8.10"), None);
+    }
+
+    #[test]
+    fn machine_code_for_told_generation_beats_ptx_for_later_generation() {
+        // A multi-arch binary with sm_75 machine code and forward-compat PTX only for sm_120
+        // (e.g. PyTorch cu135 built with `7.5 ... 12.0+PTX`): when the program is told 7.5 or 8.0,
+        // the sm_120 PTX was compiled with `__CUDA_ARCH__ == 1200` (leaving sm_75 kernels as stubs),
+        // so the sm_75 machine code must be translated instead of retargeting the sm_120 PTX.
+        let fat = fatbin::parse(ELF75_PTX75).unwrap();
+        let ptx120 = NewEntry::replace(
+            &fat.entries[1],
+            b".version 9.5\n.target sm_120\n.address_size 64\n".to_vec(),
+            120,
+            (9, 5),
+        );
+        let program = fatbin::build(&[NewEntry::copy_of(&fat.entries[0]), ptx120]);
+        let program = fatbin::parse(&program).unwrap();
+
+        // Default (told 7.5): translate sm_75 machine code, not sm_120 PTX.
+        let default = Policy::default();
+        assert_eq!(default.given_from(&program), Some(75));
+        let adapted = default.adapt_fatbin(&program).unwrap();
+        assert_eq!(adapted.outcome, translated_fixture(1));
+
+        // Explicitly told 7.5: same.
+        let told75 = Policy {
+            told_sm: Some(75),
+            ..Policy::default()
+        };
+        assert_eq!(told75.given_from(&program), Some(75));
+        assert_eq!(told75.adapt_fatbin(&program).unwrap().outcome, translated_fixture(1));
+
+        // Told 8.0: sm_120 PTX is still a later generation than 8.0, so sm_75 machine code is
+        // taken and `told_limit` lowers the caller to 7.5 so caller and code agree.
+        let told80 = Policy {
+            told_sm: Some(80),
+            ..Policy::default()
+        };
+        assert_eq!(told80.given_from(&program), Some(75));
+        assert_eq!(told80.told_limit(&program), Some(75));
+        assert_eq!(told80.adapt_fatbin(&program).unwrap().outcome, translated_fixture(1));
+
+        // Told 12.0: sm_120 PTX matches what the program is told, so PTX is retargeted.
+        let told120 = Policy {
+            told_sm: Some(120),
+            ..Policy::default()
+        };
+        assert_eq!(told120.given_from(&program), Some(120));
+        assert!(matches!(
+            told120.adapt_fatbin(&program).unwrap().outcome,
+            Outcome::Retargeted { from_sm: 120, .. }
+        ));
+
+        // With machine-code translation disabled, fall back to retargeting the sm_120 PTX.
+        let no_translate = Policy {
+            translate: Translate::Never,
+            ..Policy::default()
+        };
+        assert_eq!(no_translate.given_from(&program), Some(120));
+        assert!(matches!(
+            no_translate.adapt_fatbin(&program).unwrap().outcome,
+            Outcome::Retargeted { from_sm: 120, .. }
+        ));
     }
 
     #[test]
