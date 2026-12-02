@@ -23,6 +23,9 @@ use super::{
 
 const PARALLEL_CODE_BYTES: usize = 64 * 1024;
 
+/// The words a top-addressed frame keeps for the registers room-making may put away at once.
+const TOP_FRAME_ROOM: u32 = 16;
+
 /// Translate an sm_75 or supported sm_80 cubin to sm_70.
 pub fn translate(data: &[u8], want_map: bool) -> Result<TranslateResult, String> {
     translate_with_options(data, want_map, &Options::default())
@@ -484,9 +487,28 @@ pub(super) fn translate_with_threads(
                         let mut sorted_uniform = f.uniform.clone();
                         sorted_uniform.sort_unstable();
                         b.assign_slots(&sorted_uniform, &pairs_set);
+                        // VF_BORROW >= 5: room is made where there is none, and the frame
+                        // is addressed from the stack pointer; in a function that never moves it.
+                        // A kernel that never uses R1 needs no stack pointer: its frame is
+                        // addressed from the top of the thread's local memory at each instruction,
+                        // and no room is made (spilling victims is addressed from the pointer).
                         if opts.borrow >= 5 && b.r1_fixed {
-                            b.room = true;
-                            b.from_r1 = true;
+                            let first = &fs[0].src[0];
+                            let entry_sets_r1 = super::stack_top(first)
+                                && first.writes == [(crate::decode::LETTER_R, 1)]
+                                && crate::pairing::unguarded(first);
+                            let uses_r1 = fs[0].src.iter().any(|d| {
+                                d.reads
+                                    .iter()
+                                    .any(|&(letter, register, _)| letter == crate::decode::LETTER_R && register == 1)
+                                    || d.writes
+                                        .iter()
+                                        .any(|&(letter, register)| letter == crate::decode::LETTER_R && register == 1)
+                            });
+                            if entry_sets_r1 || uses_r1 {
+                                b.room = true;
+                                b.from_r1 = true;
+                            }
                         }
                         let mut spans_by_q: std::collections::BTreeMap<u32, std::collections::BTreeSet<usize>> =
                             std::collections::BTreeMap::new();
@@ -508,6 +530,30 @@ pub(super) fn translate_with_threads(
                                 )));
                             }
                         }
+                        // A top-addressed frame (a kernel that does not use R1 as its stack
+                        // pointer) can make room too, with one register above the kernel's own for
+                        // the frame's base. The frame is sized before translation, because its
+                        // offsets are measured from that size.
+                        // Above every register the kernel may use: the parser's highest misses
+                        // what a matrix load or product writes as a range, so the declared count
+                        // is the safe lower bound.
+                        let first_free = (b.highest + 1).max(f.registers);
+                        let frame_base = if opts.borrow >= 5
+                            && !b.from_r1
+                            && b.top > b.highest
+                            && first_free <= b.top
+                            && first_free <= 253
+                        {
+                            let base = first_free;
+                            b.room = true;
+                            for regs in b.taken.iter_mut() {
+                                super::regset_set(regs, base);
+                            }
+                            b.frame_bytes = (4 * (b.slot_count() + TOP_FRAME_ROOM) + 15) & !15;
+                            Some(base)
+                        } else {
+                            None
+                        };
                         let placed = placement(
                             b.top + 1,
                             &[],
@@ -520,6 +566,7 @@ pub(super) fn translate_with_threads(
                             None,
                             &[],
                             &[],
+                            false,
                         )?;
                         let slot = gslots[0];
                         let si = indices[0];
@@ -543,6 +590,7 @@ pub(super) fn translate_with_threads(
                             false,
                             &held_at,
                             borrowed.as_mut(),
+                            frame_base,
                         ) {
                             Ok(tr) => {
                                 if say_borrows {
@@ -600,6 +648,7 @@ pub(super) fn translate_with_threads(
                         if rows.is_empty() { None } else { Some(&rows) },
                         &row_kept,
                         &held_preds,
+                        false,
                     )?;
                     let (
                         mut place,
@@ -613,6 +662,7 @@ pub(super) fn translate_with_threads(
                         rows_at_base,
                         kept_rows_base,
                         hold_at,
+                        _base_at,
                     ) = placed;
                     for (&u, &r) in &homes {
                         place.insert(u, r);
@@ -648,6 +698,7 @@ pub(super) fn translate_with_threads(
                             has_product_flags[k],
                             &hold_at,
                             borrowed.as_mut(),
+                            None,
                         )?;
                         result.push((si, tr));
                     }
@@ -700,6 +751,17 @@ pub(super) fn translate_with_threads(
                         }
                     })
                 };
+                // At level 3, when the registers of the program are not enough, a kernel that is
+                // entered from outside may take those above the ones the program names: no
+                // caller keeps anything there, and the V100 has them (up to R252).
+                let extend_level3 = |attempt: &mut AttemptFn<'_>, gave_up: &[String]| -> Tried {
+                    if required.is_none() && alone {
+                        attempt(false, 3, Some(252u32.saturating_sub(saves)), gave_up)
+                    } else {
+                        Err(Refused(String::new()))
+                    }
+                };
+                // plain(): level 0 with pairs fallback but no borrow (for the budget).
                 let plain = |attempt: &mut AttemptFn<'_>, gave_up: &[String]| {
                     attempt(true, 0, None, gave_up).or_else(|refused| {
                         if has_pairs_to_drop() {
@@ -732,7 +794,14 @@ pub(super) fn translate_with_threads(
                                 let original_msg = original_why.0.clone();
                                 let mut done = None;
                                 for (do_p, bl) in [(true, 1u32), (true, 2), (false, 3)] {
-                                    match attempt(do_p, bl, None, &gave_up) {
+                                    let mut result = attempt(do_p, bl, None, &gave_up);
+                                    if bl == 3
+                                        && result.is_err()
+                                        && let Ok(d) = extend_level3(&mut attempt, &gave_up)
+                                    {
+                                        result = Ok(d);
+                                    }
+                                    match result {
                                         Ok(d) => {
                                             done = Some(d);
                                             break;
@@ -800,15 +869,20 @@ pub(super) fn translate_with_threads(
                                                     Ok(d) => Ok(d),
                                                     Err(e3) => {
                                                         gave_up.push(e3.0);
-                                                        if say_borrows {
-                                                            logs.borrow_mut().push(format!(
-                                                                "  refused\t{}\t{}\tand with borrowed registers: {}",
-                                                                fs[0].name,
-                                                                original_msg,
-                                                                gave_up[1..].join("; ")
-                                                            ));
+                                                        match extend_level3(&mut attempt, &gave_up) {
+                                                            Ok(d) => Ok(d),
+                                                            Err(_) => {
+                                                                if say_borrows {
+                                                                    logs.borrow_mut().push(format!(
+                                                                        "  refused\t{}\t{}\tand with borrowed registers: {}",
+                                                                        fs[0].name,
+                                                                        original_msg,
+                                                                        gave_up[1..].join("; ")
+                                                                    ));
+                                                                }
+                                                                Err(Refused(original_msg))
+                                                            }
                                                         }
-                                                        Err(Refused(original_msg))
                                                     }
                                                 }
                                             }

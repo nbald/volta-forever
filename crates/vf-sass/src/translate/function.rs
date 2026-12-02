@@ -43,6 +43,7 @@ pub(super) fn translate_function(
     has_product_non_pair: bool,
     hold_at: &HashMap<u32, u32>,
     borrow: Option<&mut Borrowed>,
+    frame_base: Option<u32>,
 ) -> Result<TransResult, Refused> {
     if fd.needs_lane && fd.entered_inside {
         return Err(Refused(
@@ -84,6 +85,7 @@ pub(super) fn translate_function(
         scratch_taken: HashMap::new(),
         mem_regs: HashMap::new(),
         base_reg: None,
+        frame_base,
         spilled: HashMap::new(),
         lower_item_idx: None,
         top_again: None,
@@ -93,6 +95,9 @@ pub(super) fn translate_function(
     let frame = ctx.borrow.as_ref().map_or(0, |b| b.frame_bytes);
     let has_room = ctx.borrow.as_ref().is_some_and(|b| b.room);
     let has_slots = ctx.borrow.as_ref().is_some_and(|b| !b.slots.is_empty());
+    // A frame addressed from the stack pointer (it is moved under the frame at the start); or
+    // from the top of the thread's local memory, loaded at each instruction that reads it.
+    let from_r1 = ctx.borrow.as_ref().is_some_and(|b| b.from_r1);
     let needs_stack_top = frame > 0 || has_room;
     // At level 3 a matrix sequence takes the lane at its instruction (`Ctx::lane`), and what reads
     // it is put before the sequence below: such a function takes the full path everywhere.
@@ -168,8 +173,8 @@ pub(super) fn translate_function(
         } else if needs_stack_top && ctx.top_again.is_none() && stack_top(d) {
             ctx.top_again = Some(i);
         }
-        // Level 3: check the stack pointer.
-        if frame > 0 {
+        // Level 3: check the stack pointer, where the frame is addressed from it.
+        if frame > 0 && from_r1 {
             if i == 0 {
                 // The first instruction must set R1 from c[0x0][0x28] unguarded.
                 if !ctx.entry_sets_r1 {
@@ -248,18 +253,31 @@ pub(super) fn translate_function(
         // operands late: it says when, and what follows waits; what is brought back arrives
         // on a scoreboard, and what follows the last waits.
         if let Some(spill_regs) = ctx.spilled.get(&i).cloned() {
-            let borrow = ctx.borrow.as_ref().unwrap();
-            let depth_at_i = borrow.depth[i].unwrap();
-            let n_slots = borrow.slot_count() as i32;
+            let (from_r1, depth_at_i, n_slots, frame_bytes) = {
+                let borrow = ctx.borrow.as_ref().unwrap();
+                (
+                    borrow.from_r1,
+                    borrow.depth[i],
+                    borrow.slot_count() as i32,
+                    borrow.frame_bytes as i32,
+                )
+            };
+            // The frame is addressed from R1 (the stack pointer), or from the register kept for a
+            // top-addressed frame's base, loaded at this instruction from c[0x0][0x28].
             let mut saves: Vec<Item> = Vec::new();
+            let base_reg = if from_r1 { 1 } else { ctx.frame_top(i, &mut saves)? };
             let mut backs: Vec<Item> = Vec::new();
             for (k, &r) in spill_regs.iter().enumerate() {
-                let offset = (depth_at_i + 4 * (n_slots + k as i32)) as u32;
+                let offset = if from_r1 {
+                    (depth_at_i.unwrap() + 4 * (n_slots + k as i32)) as u32
+                } else {
+                    ((4 * (n_slots + k as i32) - frame_bytes) & 0xFFFFFF) as u32
+                };
                 // STL: save the register into the frame.
                 let stl_word = assemble::assemble(
                     "stl__sImmOffset",
                     &[
-                        ("Ra", assemble::OpVal::Int(1)),
+                        ("Ra", assemble::OpVal::Int(base_reg)),
                         ("Rb", assemble::OpVal::Int(r)),
                         ("Ra_offset", assemble::OpVal::Int(offset)),
                     ],
@@ -277,7 +295,7 @@ pub(super) fn translate_function(
                     "ldl__sImmOffset",
                     &[
                         ("Rd", assemble::OpVal::Int(r)),
-                        ("Ra", assemble::OpVal::Int(1)),
+                        ("Ra", assemble::OpVal::Int(base_reg)),
                         ("Ra_offset", assemble::OpVal::Int(offset)),
                         ("dst_wr_sb", assemble::OpVal::Int(ARRIVES)),
                     ],
@@ -352,7 +370,7 @@ pub(super) fn translate_function(
         // within the section counts from there), and a branch to offset 0 reads the lane again.
         // Level 3: the stack pointer starts under the frame. With room to be made, how large
         // the frame is is known at the end: `lower_item_idx`.
-        if i == 0 && (frame > 0 || (has_room && ctx.entry_sets_r1)) {
+        if i == 0 && from_r1 && (frame > 0 || (has_room && ctx.entry_sets_r1)) {
             let lower_frame = frame.max(16);
             let iadd = assemble::assemble(
                 "iadd3_imm__RsIR_RIR",
@@ -445,9 +463,15 @@ pub(super) fn translate_function(
     if has_room {
         let borrow = ctx.borrow.as_mut().unwrap();
         // The frame with the room made: the uniform registers, then as many words as an
-        // instruction put away at once.
-        borrow.frame_bytes = (4 * (borrow.slot_count() + borrow.spill) + 15) & !15;
-        if borrow.frame_bytes > 0
+        // instruction put away at once. A top-addressed frame was sized before translation, its
+        // offsets measured from that size; the spills must fit in it.
+        if from_r1 {
+            borrow.frame_bytes = (4 * (borrow.slot_count() + borrow.spill) + 15) & !15;
+        } else if 4 * (borrow.slot_count() + borrow.spill) > borrow.frame_bytes {
+            return Err(Refused("a top-addressed frame too small for the room made".into()));
+        }
+        if from_r1
+            && borrow.frame_bytes > 0
             && let Some(ta) = ctx.top_again
         {
             return Err(Refused(format!(

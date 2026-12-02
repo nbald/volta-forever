@@ -28,7 +28,10 @@
 # validator). The exit status is 1 when the translation as it is has a problem somewhere, when a
 # control changes the translation of a cubin and is not objected to there (a hole in the
 # validator, or a control that tests nothing there), or when the validator stopped without a
-# verdict. Apart: the controls of CHANGES_THE_PROGRAM in reference/controls.py (no objection is no
+# verdict. HALF_CONTROLS runs in these passes (k_half.sm75.cubin, made by make_half_cubin.py,
+# carries a Turing zero-fill load and an F2FP; on the other cubins they change nothing), and so
+# does LEPC_CONTROLS (k_lepc.sm75.cubin carries the pair). Apart: the
+# controls of CHANGES_THE_PROGRAM in reference/controls.py (no objection is no
 # hole), and the cases of RIGHT_THERE there, where what a control changed stays right, each looked
 # at (reference/controls.py decides a cubin's verdict for both: unobjected()). (Until 2026-11-23 a control had to be objected to in one cubin only: the validator could
 # have lost the objection in all others unnoticed.) A cubin whose translation as it is has
@@ -68,7 +71,7 @@ python3 -I - "$W/reference" "$out/of-the-program" > "$out/todo" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 import controls as c
-passes = [('default', [x for x in c.CONTROLS if x != 'as it is' and x not in c.COMPANION_CONTROLS]),
+passes = [('default', [x for x in c.CONTROLS if x != 'as it is' and x not in c.COMPANION_CONTROLS] + c.HALF_CONTROLS),
           ('1', c.BORROW_CONTROLS),
           ('8', c.FRAME_CONTROLS + c.PRODUCT_L3_CONTROLS + ['unguarded', 'lanes', 'lane_unread', 'unwaited', 'unordered', 'soon']),
           ('5', c.ROOM_CONTROLS + c.FRAME_CONTROLS),

@@ -1,5 +1,45 @@
 # Changes
 
+## Unreleased
+
+### Fixed
+
+- A kernel that does not use R1 as its stack pointer (its frame is addressed from
+  `c[0x0][0x28]`) can now make room: when level 3 finds no 8 registers in a row, it keeps one
+  register above the kernel's own (the first above its declared count) for the frame's base,
+  sizes the frame before translation (the spills' offsets are measured from its size), and
+  addresses the save and restore through that base. The six `128x128` half kernels of the CUDA
+  13.5 cuBLAS image: four translate and the independent validator accepts them (98 functions of
+  that image, 0 problems); the two `_tn` variants declare 254 registers and are refused, with no
+  register left for the base. A 128×128 and a 256×256 half GEMM on a V100 are both the CPU
+  reference's (`tests/gpu/run.sh`). The Python reference mirrors the translation.
+- Turing's `MUFU.TANH` (tanh of one f32), which sm_70 has no instruction for, is translated
+  to the arithmetic the PTX lowering of `tanh.approx.f32` already uses — `FMUL` by `2*log2(e)`,
+  `MUFU.EX2`, `FADD` one, `MUFU.RCP`, `FMUL` by -2, `FADD` one — in one register, with each
+  `MUFU` naming a scoreboard the next step waits for and a last `MUFU.RCP` signalling the
+  source's scoreboard after the destination is written (a fixed-latency add cannot). On a V100
+  the translation is at most `1.9e-7` from the true tanh over 2,048 inputs from -100 to 100,
+  where the hardware's own `MUFU.TANH` on an RTX 3060 is at most `6.8e-6` (`docs/emulations.md`).
+  The validator learned the sequence and the control `tanh_without_reciprocal` is objected to;
+  a checked-in `k_tanh.sm75.cubin` makes it live. The CUDA 13.5 cuBLAS image's two CUTLASS GELU
+  kernels now pass the `MUFU` they were refused for and are refused for registers (`LIMITS.md`).
+- The CUDA 13.5 cuBLAS half GEMM runs on a V100 without the CUDA 12.9 forwarder: the kernel
+  cuBLAS selects (`turing_fp16_s1688gemm_fp16_128x256_ldg8_relu_f2f_stages_32x1_nn`) translates
+  and runs, and all 65,536 outputs of the probe's 256×256 GEMM are the CPU reference's
+  (`tests/gpu/run.sh`, `runtime-13.5-ptx`); an RTX 3060 run of the same probe, natively, gives
+  the same. Turing's zero-fill loads (`Pnz`) become a load under the predicate and `RZ` moves
+  under its complement; `F2FP.PACK_AB` (two f32 to two f16 in one register, which the sm_75
+  description has and NVIDIA's disassembler prints for SM80 only) becomes two `F2F.F16.F32` and
+  a `PRMT`; the sm_75 cache/scope table of a rebuilt load is sm_70's, and the load keeps the batch
+  it names. A kernel entered from outside may use the registers above the ones it names when
+  level 3 would otherwise refuse it, and a kernel that does not use R1 gets its frame from the
+  top of the thread's local memory. The independent validator learned the F2FP and zero-fill
+  sequences, that a rebuilt zero-fill load is the program's own instruction (it keeps the batch
+  it names), and that `BRA.U`'s `cond=1` is the uniform modifier, not a condition; a checked-in
+  `k_half.sm75.cubin` makes the F2FP and zero-fill controls live. Six `turing_fp16_s1688gemm`
+  128x128 variants and the image's CUTLASS GELU kernels (for `MUFU`) are still refused
+  (`LIMITS.md`, "Kernels refused").
+
 ## 0.1.7 (2026-12-01)
 
 ### Fixed

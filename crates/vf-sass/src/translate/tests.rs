@@ -44,8 +44,21 @@ fn a_batch_does_not_become_marks_of_reuse() {
 #[test]
 fn a_product_has_seventeen_registers() {
     for base in [10u32, 11] {
-        let (_, _, _, lane, kept, gathered, scratch, free, _, _, _) =
-            placement(base, &[], &[], false, 0, true, MATRIX_SCRATCH, true, None, &[], &[]).unwrap();
+        let (_, _, _, lane, kept, gathered, scratch, free, _, _, _, _) = placement(
+            base,
+            &[],
+            &[],
+            false,
+            0,
+            true,
+            MATRIX_SCRATCH,
+            true,
+            None,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
         let (lane, kept, gathered, scratch) = (lane.unwrap(), kept.unwrap(), gathered.unwrap(), scratch.unwrap());
         assert_eq!(free - base, 1 + KEPT + GATHERED + MATRIX_SCRATCH);
         assert!(gathered % 2 == 0 && scratch % 2 == 0);
@@ -299,13 +312,67 @@ fn an_errbar_keeps_its_drain() {
     );
 }
 
+/// A top-addressed frame that may make room keeps one register for the frame's base
+/// (`c[0x0][0x28]`) after everything else the translation places.
+#[test]
+fn a_top_frame_base_is_reserved_after_placement() {
+    for base in [10u32, 11] {
+        let without = placement(
+            base,
+            &[],
+            &[],
+            false,
+            0,
+            true,
+            MATRIX_SCRATCH,
+            false,
+            None,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
+        let with = placement(
+            base,
+            &[],
+            &[],
+            false,
+            0,
+            true,
+            MATRIX_SCRATCH,
+            false,
+            None,
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+        assert_eq!(with.11, Some(without.7), "the base is the first register left free");
+        assert_eq!(with.7, without.7 + 1, "and it is kept");
+        assert_eq!(without.11, None);
+    }
+}
+
 /// A function with matrix loads and no product has the lane and the eight registers to
 /// compute into, and nothing kept.
 #[test]
 fn loads_alone_keep_nothing() {
     for base in [10u32, 11] {
-        let (_, _, _, lane, kept, gathered, scratch, free, _, _, _) =
-            placement(base, &[], &[], false, 0, true, MATRIX_SCRATCH, false, None, &[], &[]).unwrap();
+        let (_, _, _, lane, kept, gathered, scratch, free, _, _, _, _) = placement(
+            base,
+            &[],
+            &[],
+            false,
+            0,
+            true,
+            MATRIX_SCRATCH,
+            false,
+            None,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap();
         assert_eq!(free - base, 1 + MATRIX_SCRATCH);
         assert!(lane.is_some() && kept.is_none() && gathered.is_none() && scratch.unwrap() % 2 == 0);
     }
@@ -2672,5 +2739,557 @@ fn the_immediate_form_of_uflo_is_translated_in_a_whole_kernel() {
             let next = word(code, *new as usize + 16);
             assert_ne!((next >> WAIT) & (1 << ARRIVES), 0, "VF_BORROW={borrow} +{origin:#x}");
         }
+    }
+}
+/// A global load whose sm_75 table has a hint that sm_70 has no field for is rebuilt with sm_70's
+/// table: the data registers, the guard and the scoreboards stay.
+#[test]
+fn a_turing_global_load_gets_the_sm70_cache_and_scope() {
+    let mut dec75 = Decoder::new(75);
+    let mut dec70 = Decoder::new(70);
+    for (word, rd, ra) in [
+        (0x140a2400001e4d240000000082847381u128, 132, 130),
+        (0x1406a200001f4b24000000008a987381u128, 152, 138),
+    ] {
+        let d = dec75.decode(word).expect("sm_75 LDG");
+        assert!(dec70.decode(word).is_none(), "the Turing word is not sm_70");
+        let word70 = super::instruction::sm70_ldg_without_hints(&d).expect("rebuilt");
+        let d70 = dec70.decode(word70).expect("sm_70 LDG");
+        assert_eq!(d70.name, "ldg__sImmOffset");
+        assert_eq!(d70.op_or(crate::generated::fields::OP_RD, 255), rd);
+        assert_eq!(d70.op_or(crate::generated::fields::OP_RA, 255), ra);
+        assert_eq!(
+            d70.op_or(crate::generated::fields::OP_SZ, 255),
+            d.op_or(crate::generated::fields::OP_SZ, 255)
+        );
+        assert_eq!(
+            d70.op_or(crate::generated::fields::OP_SRC_REL_SB, 255),
+            d.op_or(crate::generated::fields::OP_SRC_REL_SB, 255)
+        );
+        assert_eq!(
+            d70.op_or(crate::generated::fields::OP_DST_WR_SB, 255),
+            d.op_or(crate::generated::fields::OP_DST_WR_SB, 255)
+        );
+        assert_eq!(
+            d70.op_or(crate::generated::fields::OP_PG, 255),
+            d.op_or(crate::generated::fields::OP_PG, 255)
+        );
+        assert_eq!(
+            d70.op_or(crate::generated::fields::OP_PG_AT_NOT, 255),
+            d.op_or(crate::generated::fields::OP_PG_AT_NOT, 255)
+        );
+    }
+}
+
+/// Turing's F2FP converts its high half in a register of the translation that is placed once for
+/// the function, with the scratch ones: not one more register for every conversion (which ran
+/// past the 255 registers a V100 has, and left the section header unable to say how many).
+#[test]
+fn a_turing_packed_conversion_uses_the_scratch_register() {
+    use crate::generated::fields::{OP_RA, OP_RB, OP_RD};
+    let mut dec75 = Decoder::new(75);
+    let mut dec70 = Decoder::new(70);
+    // The half kernel's `f2fp__RRR` at 0x3ce0 (Rd=184, Ra=185, Rb=184), on small registers.
+    let base = 0x011fe400000000ff000000b8b9b8723eu128;
+    let mut field = |word, name, value| {
+        let d = dec75.decode(word).expect("sm_75 F2FP");
+        super::util::put_operand(&d, name, value, 75).expect("the operand is in its class")
+    };
+    let word = field(base, OP_RD, 2);
+    let word = field(word, OP_RA, 3);
+    let word = field(word, OP_RB, 2);
+    let f2fp = dec75.decode(word).expect("sm_75 F2FP");
+    assert_eq!(
+        (f2fp.op_or(OP_RD, 255), f2fp.op_or(OP_RA, 255), f2fp.op_or(OP_RB, 255)),
+        (2, 3, 2)
+    );
+    let exit = assemble::assemble("exit_", &[]).unwrap();
+    let src = vec![f2fp, dec75.decode(exit).expect("sm_75 EXIT")];
+    let fd = FuncData {
+        name: "f2fp_test".into(),
+        registers: 8,
+        tables: vec![],
+        src,
+        uniform: vec![],
+        pairs: vec![],
+        needs_pool: false,
+        uniform_predicates: vec![],
+        highest: 3,
+        scratch_need: 1,
+        needs_lane: false,
+        product_count: 0,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+    };
+    let predicates = super::context::stand_ins(&fd).unwrap();
+    let result = super::function::translate_function(
+        &mut dec70,
+        &fd,
+        &predicates,
+        &HashMap::new(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(4),
+        5,
+        None,
+        HashMap::new(),
+        HashMap::new(),
+        false,
+        false,
+        &HashMap::new(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(result.count, 7, "the five program and scratch registers, and two more");
+    assert_eq!(
+        result.items.iter().map(|item| item.what).collect::<Vec<_>>(),
+        [
+            "f2fp: convert high half",
+            "f2fp: convert low half",
+            "f2fp: pack halves",
+            "same"
+        ]
+    );
+    let mut ops = |k: usize| dec70.decode(result.items[k].word).expect("sm_70").clone();
+    let high = ops(0);
+    let low = ops(1);
+    let pack = ops(2);
+    assert_eq!(
+        high.op_or(crate::generated::fields::OP_RD, 255),
+        4,
+        "the high half converts into the scratch register"
+    );
+    assert_eq!(
+        low.op_or(crate::generated::fields::OP_RD, 255),
+        2,
+        "the low half into the destination"
+    );
+    assert_eq!(pack.op_or(crate::generated::fields::OP_RD, 255), 2);
+    assert_eq!(
+        pack.op_or(crate::generated::fields::OP_RC, 255),
+        4,
+        "the pack reads the scratch register"
+    );
+}
+
+/// A Turing zero-fill load (`@Pnz LDG Rd, [Ra], P3`, 128 bits) becomes the load under the
+/// predicate and a MOV of RZ into each destination under its complement, as ptxas writes it for
+/// Volta. The rebuilt load keeps the batch and the wait hint of the original scheduling table.
+/// (The word is the half kernel's at 0x970, with its registers made small.)
+#[test]
+fn a_turing_zero_fill_load_becomes_a_guarded_load_and_zero_moves() {
+    use crate::generated::fields::{OP_PG, OP_PG_AT_NOT, OP_RA, OP_RB, OP_RD};
+    let mut dec75 = Decoder::new(75);
+    let mut dec70 = Decoder::new(70);
+    let base = 0x140a2400001e4d240000000082847381u128;
+    let mut field = |word, name, value| {
+        let d = dec75.decode(word).expect("sm_75 LDG");
+        super::util::put_operand(&d, name, value, 75).expect("the operand is in its class")
+    };
+    let word = field(base, OP_RD, 2);
+    let word = field(word, OP_RA, 0);
+    let d75 = dec75.decode(word).expect("sm_75 LDG");
+    assert_eq!(d75.op_or(OP_PG, 7), 7, "no instruction guard");
+    assert_eq!(
+        d75.op_or_name("TABLES_Pnz_0(Pnz@not,Pnz)", 0),
+        4,
+        "the zero-fill predicate is P3"
+    );
+    assert_eq!(
+        d75.op_or_name("TABLES_opex_0(batch_t,usched_info)", 0),
+        178,
+        "batch 5, wait hint 18"
+    );
+    let exit = assemble::assemble("exit_", &[]).unwrap();
+    let fd = FuncData {
+        name: "pnz_test".into(),
+        registers: 8,
+        tables: vec![],
+        src: vec![d75, dec75.decode(exit).expect("sm_75 EXIT")],
+        uniform: vec![],
+        pairs: vec![],
+        needs_pool: false,
+        uniform_predicates: vec![],
+        highest: 5,
+        scratch_need: 0,
+        needs_lane: false,
+        product_count: 0,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+    };
+    let predicates = super::context::stand_ins(&fd).unwrap();
+    let result = super::function::translate_function(
+        &mut dec70,
+        &fd,
+        &predicates,
+        &HashMap::new(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        6,
+        None,
+        HashMap::new(),
+        HashMap::new(),
+        false,
+        false,
+        &HashMap::new(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        result.items.iter().map(|item| item.what).collect::<Vec<_>>(),
+        [
+            "zero fill: load where the predicate holds",
+            "zero fill: zeros elsewhere",
+            "zero fill: zeros elsewhere",
+            "zero fill: zeros elsewhere",
+            "zero fill: zeros elsewhere",
+            "same"
+        ]
+    );
+    let load = dec70.decode(result.items[0].word).expect("sm_70 LDG");
+    assert_eq!(load.name, "ldg__sImmOffset");
+    assert_eq!(load.op_or(OP_PG, 7), 3, "the load is under P3");
+    assert_eq!(load.op_or(OP_PG_AT_NOT, 0), 0);
+    assert_eq!(
+        load.op_or_name("TABLES_opex_0(batch_t,usched_info)", 0),
+        178,
+        "the rebuilt load keeps the batch and the wait hint"
+    );
+    for (k, register) in (2u32..6).enumerate() {
+        let zero = dec70.decode(result.items[k + 1].word).expect("sm_70 MOV");
+        assert_eq!(zero.name, "mov__RRR_RR");
+        assert_eq!(zero.op_or(OP_RD, 255), register, "into R{register}");
+        assert_eq!(zero.op_or(OP_RB, 255), 255, "RZ");
+        assert_eq!(zero.op_or(OP_PG, 7), 3, "under !P3");
+        assert_eq!(zero.op_or(OP_PG_AT_NOT, 0), 1);
+    }
+}
+
+/// The same load with its zero-fill predicate at PT (the table value 0) does not need the zero
+/// moves: it is rebuilt as the plain load, the guard and the scheduling table unchanged.
+#[test]
+fn a_turing_load_without_a_zero_fill_predicate_keeps_its_batch() {
+    use crate::generated::fields::{OP_RA, OP_RD};
+    let mut dec75 = Decoder::new(75);
+    let mut dec70 = Decoder::new(70);
+    let base = 0x140a2400001e4d240000000082847381u128;
+    let mut field = |word, name, value| {
+        let d = dec75.decode(word).expect("sm_75 LDG");
+        super::util::put_operand(&d, name, value, 75).expect("the operand is in its class")
+    };
+    let word = field(base, 26, 0);
+    let word = field(word, OP_RD, 2);
+    let word = field(word, OP_RA, 0);
+    let d75 = dec75.decode(word).expect("sm_75 LDG");
+    assert_eq!(d75.op_or_name("TABLES_Pnz_0(Pnz@not,Pnz)", 0), 0);
+    let rebuilt = super::instruction::sm70_ldg_without_hints(&d75).expect("rebuilt");
+    let d70 = dec70.decode(rebuilt).expect("sm_70 LDG");
+    assert_eq!(d70.op_or(crate::generated::fields::OP_PG, 7), 7);
+    assert_eq!(
+        d70.op_or_name("TABLES_opex_0(batch_t,usched_info)", 0),
+        178,
+        "the batch and the wait hint are kept"
+    );
+}
+
+/// The words and function of the tests for Turing's packed f32-to-f16 conversion.
+const F2FP_WORD: u128 = 0x011fe400000000ff000000b8b9b8723e;
+
+/// The half kernel's `F2FP` word with its registers made small: `Rd=2, Ra=3, Rb=2`.
+fn small_f2fp() -> u128 {
+    use crate::generated::fields::{OP_RA, OP_RB, OP_RD};
+    let word = with_operand(F2FP_WORD, OP_RD, 2);
+    let word = with_operand(word, OP_RA, 3);
+    with_operand(word, OP_RB, 2)
+}
+
+fn f2fp_function(word: u128, scratch_need: u32) -> FuncData {
+    let mut dec75 = Decoder::new(75);
+    let exit = assemble::assemble("exit_", &[]).unwrap();
+    FuncData {
+        name: "f2fp_test".into(),
+        registers: 8,
+        tables: vec![],
+        src: vec![
+            dec75.decode(word).expect("sm_75 F2FP"),
+            dec75.decode(exit).expect("sm_75 EXIT"),
+        ],
+        uniform: vec![],
+        pairs: vec![],
+        needs_pool: false,
+        uniform_predicates: vec![],
+        highest: 3,
+        scratch_need,
+        needs_lane: false,
+        product_count: 0,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+    }
+}
+
+fn translate_f2fp(word: u128, scratch_need: u32) -> Result<Vec<Item>, Refused> {
+    let fd = f2fp_function(word, scratch_need);
+    let predicates = super::context::stand_ins(&fd).unwrap();
+    let mut dec70 = Decoder::new(70);
+    let scratch = if scratch_need > 0 { Some(4) } else { None };
+    super::function::translate_function(
+        &mut dec70,
+        &fd,
+        &predicates,
+        &HashMap::new(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        scratch,
+        5,
+        None,
+        HashMap::new(),
+        HashMap::new(),
+        false,
+        false,
+        &HashMap::new(),
+        None,
+        None,
+    )
+    .map(|result| result.items)
+}
+
+/// A guarded `F2FP` keeps its guard on the conversion into the destination and on the pack; the
+/// high half is converted unguarded into a register of the translation, which nothing reads
+/// outside the guard. Both polarities of the guard are the instruction's.
+#[test]
+fn a_guarded_packed_conversion_keeps_its_guard() {
+    use crate::generated::fields::{OP_PG, OP_PG_AT_NOT, OP_RA, OP_RB, OP_RC, OP_RD};
+    for (pg, pg_not) in [(0u64, 0u64), (2, 1)] {
+        let mut word = with_operand(small_f2fp(), OP_PG, pg);
+        word = with_operand(word, OP_PG_AT_NOT, pg_not);
+        let d = Decoder::new(75).decode(word).expect("sm_75 F2FP");
+        assert_eq!((d.op_or(OP_RA, 255), d.op_or(OP_RB, 255)), (3, 2));
+        let items = translate_f2fp(word, 1).expect("a translation");
+        assert_eq!(
+            items.iter().map(|item| item.what).collect::<Vec<_>>(),
+            [
+                "f2fp: convert high half",
+                "f2fp: convert low half",
+                "f2fp: pack halves",
+                "same"
+            ]
+        );
+        let mut dec70 = Decoder::new(70);
+        let mut text = |k: usize| dec70.decode(items[k].word).expect("sm_70");
+        let high = text(0);
+        assert_eq!(high.op_or(OP_PG, 7), 7, "the high half converts unguarded");
+        assert_eq!(high.op_or(OP_PG_AT_NOT, 0), 0);
+        for k in [1, 2] {
+            let item = text(k);
+            assert_eq!(item.op_or(OP_PG, 7), pg as u32, "the guard of the instruction");
+            assert_eq!(item.op_or(OP_PG_AT_NOT, 0), pg_not as u32, "and its polarity");
+        }
+        assert_eq!(text(1).op_or(OP_RD, 255), 2, "the low half into Rd");
+        assert_eq!(text(2).op_or(OP_RC, 255), 4, "the pack reads the high half");
+    }
+}
+
+/// A `F2FP` whose high source is RZ packs zero there: there is no high conversion, and the pack
+/// reads RZ. (The sequence is two instructions, not three.)
+#[test]
+fn a_packed_conversion_with_no_high_source_packs_zero() {
+    use crate::generated::fields::{OP_RA, OP_RC};
+    let word = with_operand(small_f2fp(), OP_RA, 255);
+    let items = translate_f2fp(word, 0).expect("a translation");
+    assert_eq!(
+        items.iter().map(|item| item.what).collect::<Vec<_>>(),
+        ["f2fp: convert low half", "f2fp: pack halves", "same"]
+    );
+    let mut dec70 = Decoder::new(70);
+    let pack = dec70.decode(items[1].word).expect("sm_70 PRMT");
+    assert_eq!(pack.op_or(OP_RC, 255), 255, "the high half is RZ");
+}
+
+/// A destination format, saturation, relu or rounding that is not the plain f16 conversion is
+/// refused, with its reason: the sequence stands for the plain one only. (A merge bit or the
+/// rounding modes 1 and 2 make no `f2fp__RRR` at all: another class or none, which the
+/// translator refuses elsewhere.)
+#[test]
+fn a_packed_conversion_of_another_format_is_refused() {
+    use crate::generated::fields::{OP_DSTFMT, OP_RELU, OP_RNDMODE, OP_SATFINITE};
+    let cases = [
+        (OP_DSTFMT, 1, "dstfmt"),
+        (OP_SATFINITE, 1, "satfinite"),
+        (OP_RELU, 1, "relu"),
+        (OP_RNDMODE, 3, "rndMode"),
+    ];
+    for (operand, value, what) in cases {
+        let word = with_operand(small_f2fp(), operand, value);
+        let refused = match translate_f2fp(word, 1) {
+            Ok(_) => panic!("{what}: translated"),
+            Err(refused) => refused,
+        };
+        assert_eq!(
+            refused.0, "F2FP with a destination format or a rounding that is not translated at 0x0",
+            "{what}"
+        );
+    }
+}
+
+/// The half test kernel (tests/kernels/translate/k_half.sm75.cubin, `make_half_cubin.py`): one
+/// function, translated, its zero-fill load and packed conversion mapped to the sequences that
+/// stand for them. The cubin is host-only data: what it computes is not run on a GPU.
+#[test]
+fn the_half_test_kernel_is_translated() {
+    let cubin = include_bytes!("../../../../tests/kernels/translate/k_half.sm75.cubin");
+    let result = translate(cubin, true).expect("a cubin");
+    assert_eq!(result.report.len(), 1);
+    assert_eq!(result.report[0].refused, None);
+    let map = result.map.expect("a map");
+    let whats: Vec<&str> = map.iter().map(|entry| entry.3.as_str()).collect();
+    let count = |what: &str| whats.iter().filter(|w| **w == what).count();
+    assert_eq!(count("zero fill: load where the predicate holds"), 1);
+    assert_eq!(count("zero fill: zeros elsewhere"), 4);
+    assert_eq!(count("f2fp: convert high half"), 1);
+    assert_eq!(count("f2fp: convert low half"), 1);
+    assert_eq!(count("f2fp: pack halves"), 1);
+}
+
+/// A `MUFU.TANH Rd, Rb` word of the CUDA 13.5 cuBLAS GELU kernels (its registers are made small
+/// in the tests). sm_70 has no tanh; the sequence is the one the PTX path uses for
+/// `tanh.approx.f32`, and its last step is a MUFU that signals the source's scoreboard.
+const TANH_WORD: u128 = 0x000e6400000024000000005400537308;
+
+fn small_tanh() -> u128 {
+    use crate::generated::fields::{OP_RB, OP_RD};
+    let word = with_operand(TANH_WORD, OP_RD, 2);
+    with_operand(word, OP_RB, 3)
+}
+
+fn tanh_function(word: u128) -> FuncData {
+    let mut dec75 = Decoder::new(75);
+    let exit = assemble::assemble("exit_", &[]).unwrap();
+    FuncData {
+        name: "tanh_test".into(),
+        registers: 8,
+        tables: vec![],
+        src: vec![
+            dec75.decode(word).expect("sm_75 MUFU.TANH"),
+            dec75.decode(exit).expect("sm_75 EXIT"),
+        ],
+        uniform: vec![],
+        pairs: vec![],
+        needs_pool: false,
+        uniform_predicates: vec![],
+        highest: 3,
+        scratch_need: 1,
+        needs_lane: false,
+        product_count: 0,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+    }
+}
+
+fn translate_tanh_to_items(word: u128) -> Result<Vec<Item>, Refused> {
+    let fd = tanh_function(word);
+    let predicates = super::context::stand_ins(&fd).unwrap();
+    let mut dec70 = Decoder::new(70);
+    super::function::translate_function(
+        &mut dec70,
+        &fd,
+        &predicates,
+        &HashMap::new(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(4),
+        5,
+        None,
+        HashMap::new(),
+        HashMap::new(),
+        false,
+        false,
+        &HashMap::new(),
+        None,
+        None,
+    )
+    .map(|result| result.items)
+}
+
+/// Turing's `MUFU.TANH` becomes the PTX path's tanh arithmetic: times 2 log2 e, exp, plus one,
+/// reciprocal, times -2, plus one. The temporary waits on each MUFU by its scoreboard, and a
+/// last MUFU signals the source's scoreboard after the destination is written.
+#[test]
+fn a_turing_tanh_is_exp2_and_reciprocal() {
+    use crate::generated::fields::{OP_DST_WR_SB, OP_MUFUOP, OP_PG, OP_RA, OP_RB, OP_RD, OP_REQ_BIT_SET, OP_SB, OP_SC};
+    let items = translate_tanh_to_items(small_tanh()).expect("a translation");
+    assert_eq!(
+        items.iter().map(|item| item.what).collect::<Vec<_>>(),
+        [
+            "tanh: times 2 log2 e",
+            "tanh: exp 2x",
+            "tanh: exp 2x plus one",
+            "tanh: reciprocal",
+            "tanh: twice, negated",
+            "tanh: one more",
+            "tanh: say the result is there",
+            "same",
+        ]
+    );
+    let mut dec70 = Decoder::new(70);
+    let mut d = |k: usize| dec70.decode(items[k].word).expect("sm_70");
+    let first = d(0);
+    assert_eq!((first.op_or(OP_RD, 255), first.op_or(OP_RA, 255)), (4, 3));
+    assert_eq!(first.op_or(OP_SB, 0), 0x4038AA3B);
+    assert_eq!(
+        first.op_or(OP_REQ_BIT_SET, 0),
+        (TANH_WORD >> 116) as u32 & 63,
+        "the source's wait"
+    );
+    assert_eq!((d(1).op_or(OP_RD, 255), d(1).op_or(OP_MUFUOP, 0)), (4, 2), "EX2");
+    assert_eq!(d(1).op_or(OP_DST_WR_SB, 7), 4, "arrives on the translation's board");
+    assert_eq!(d(2).op_or(OP_SC, 0), 0x3F800000);
+    assert_eq!(d(2).op_or(OP_REQ_BIT_SET, 0), 1 << 4, "waits for the EX2");
+    assert_eq!(d(3).op_or(OP_MUFUOP, 0), 4, "RCP");
+    assert_eq!(d(4).op_or(OP_SB, 0), 0xC0000000);
+    assert_eq!((d(5).op_or(OP_RD, 255), d(5).op_or(OP_RA, 255)), (2, 4));
+    assert_eq!(d(5).op_or(OP_PG, 7), 7);
+    assert_eq!(d(6).op_or(OP_MUFUOP, 0), 4);
+    assert_eq!(
+        (d(6).op_or(OP_RB, 255), d(6).op_or(OP_DST_WR_SB, 7)),
+        (2, 1),
+        "the source's scoreboard"
+    );
+    let _ = OP_RB;
+}
+
+/// A guarded `MUFU.TANH` computes the steps unguarded and writes the destination under the
+/// instruction's guard; the step that signals the scoreboard is not guarded.
+#[test]
+fn a_guarded_turing_tanh_keeps_its_guard() {
+    use crate::generated::fields::{OP_PG, OP_PG_AT_NOT};
+    for (pg, pg_not) in [(0u64, 0u64), (2, 1)] {
+        let mut word = with_operand(small_tanh(), OP_PG, pg);
+        word = with_operand(word, OP_PG_AT_NOT, pg_not);
+        let items = translate_tanh_to_items(word).expect("a translation");
+        let mut dec70 = Decoder::new(70);
+        let last = dec70.decode(items[5].word).expect("sm_70");
+        assert_eq!(last.op_or(OP_PG, 7), pg as u32, "the guard of the instruction");
+        assert_eq!(last.op_or(OP_PG_AT_NOT, 0), pg_not as u32, "and its polarity");
+        let say = dec70.decode(items[6].word).expect("sm_70");
+        assert_eq!(say.op_or(OP_PG, 7), 7, "the scoreboard step is not guarded");
     }
 }

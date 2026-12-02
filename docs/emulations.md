@@ -853,7 +853,16 @@ products, bf16 and tf32 products, bf16 arithmetic, conversions of FP8/E2M1/UE8M0
 other instructions of section 9: these appear only in PTX and are handled by the PTX
 lowering. Two exceptions come with sm_80 machine code: the 16-byte asynchronous copy from
 global to shared memory becomes a load and a store under its predicate, and the conversion
-of two f32 to f16x2 becomes conversions and a permutation. And two for bfloat16, which vLLM's
+of two f32 to f16x2, `F2FP.PACK_AB`: each f32 is `cvt.rn.f16.f32`, a single rounding to nearest
+even, `Ra` in the high half and `Rb` in the low one. The translation is two `F2F.F16.F32`, the
+high one into a register of the translation, and a `PRMT` (selector `0x5410`) that packs their
+low halves into the destination; `Rd` may be `Rb`. Three instructions for one. Both `F2F`s
+wait on all six scoreboards (mask `63`, as the sm_80 packer's conversion does), so a packed
+conversion drains every outstanding scoreboarded operation twice; narrowing the first
+conversion's wait to the source's scoreboards is possible but needs a measured case. The CUDA 13.5
+cuBLAS half GEMM uses it: on a V100 all 65,536 outputs of the probe's GEMM are the CPU
+reference's, and the same probe run natively on an RTX 3060 (where the F2FP is the hardware's)
+gives the same (`runtime-13.5-ptx` of `tests/gpu/run.sh`). And two for bfloat16, which vLLM's
 vectorized bf16 norm uses (2026-11-25):
 
 - `HFMA2.BF16_V2 Rd, Ra, 1, 1, Rc`, what NVIDIA's assembler makes of `fma.rn.bf16x2` with a
@@ -878,6 +887,18 @@ gives `0x7fff`, as its PTX lowering of the bf16 instructions does; what an sm_80
 the bits of a NaN from these two instructions was not measured. Of the tensor-core instructions,
 the machine-code translator handles Turing's matrix load and product on halves; a function
 with `IMMA` or `MOVM` is refused.
+
+Turing's `MUFU.TANH Rd, Rb` is tanh of one f32, which sm_70 has no instruction for. It becomes
+the arithmetic the PTX lowering of `tanh.approx.f32` already uses, in one register of the
+translation: `FMUL t, x, 2*log2(e)` (`0x4038aa3b`), `MUFU.EX2 t, t`, `FADD t, t, 1`,
+`MUFU.RCP t, t`, `FMUL t, t, -2`, and `FADD Rd, t, 1` under the instruction's guard. Each
+`MUFU` names a scoreboard the next step waits for; the last step is a `MUFU.RCP` of no use,
+because a fixed-latency add cannot signal the scoreboard the source named, and it must be
+signalled after the destination is written. On a V100, the translation of a kernel that does
+one `tanh` gives, over 2,048 inputs from -100 to 100, at most `1.9e-7` from the true tanh; the
+hardware's own `MUFU.TANH` on an RTX 3060 is at most `6.8e-6` from it (605 of the 2,048 are the
+same bits). The `MUFU` of the two CUTLASS GELU kernels of the CUDA 13.5 cuBLAS image is thus
+translated; they are then refused for registers (`LIMITS.md`).
 
 The mechanism of the translator (register allocation, timing rules, what is refused, the
 two implementations) is described in `docs/translator.md`.

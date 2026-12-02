@@ -79,6 +79,8 @@ pub(super) struct Ctx<'a> {
     pub(super) mem_regs: HashMap<u32, u32>,
     /// Level 3: the register holding the top of the frame at this instruction.
     pub(super) base_reg: Option<u32>,
+    /// The register kept for the base of a top-addressed frame (`c[0x0][0x28]`), or None.
+    pub(super) frame_base: Option<u32>,
     /// Room made: {instruction index: vec of registers spilled at that instruction}.
     pub(super) spilled: HashMap<usize, Vec<u32>>,
     /// The index in the items list of the R1 lowering instruction (for rewriting its immediate
@@ -153,6 +155,8 @@ impl Ctx<'_> {
         for k in 0..width {
             regset_set(&mut self.given, r + k);
         }
+        // The section declares two more than the highest register the translation uses.
+        self.next_register = self.next_register.max(r + width);
         if made {
             let entry = self.spilled.entry(self.at).or_default();
             for k in 0..width {
@@ -177,12 +181,19 @@ impl Ctx<'_> {
         let i = self.at;
         let d = &self.src[i];
         let borrow = self.borrow.as_ref()?;
-        if i == 0 || !self.entry_sets_r1 || borrow.depth[i].is_none() {
+        if i == 0 {
             return None;
         }
-        // Not at an instruction that moves the stack pointer: what is put away before it
-        // would be looked for elsewhere after it.
-        if d.writes.iter().any(|&(l, r)| l == LETTER_R && r == 1) {
+        if borrow.from_r1 {
+            if !self.entry_sets_r1 || borrow.depth[i].is_none() {
+                return None;
+            }
+            // Not at an instruction that moves the stack pointer: what is put away before it
+            // would be looked for elsewhere after it.
+            if d.writes.iter().any(|&(l, r)| l == LETTER_R && r == 1) {
+                return None;
+            }
+        } else if self.frame_base.is_none() {
             return None;
         }
         // The instruction must always go on to the next one and not be a branch or call.
@@ -243,9 +254,11 @@ impl Ctx<'_> {
             "a sequence that goes by the lane in a function that was not given a register for it".into(),
         ))
     }
-    /// The first of the registers that the sequence of a matrix instruction computes into
-    /// (`MATRIX_SCRATCH` of them). At level 3: that many in a row from an even one.
-    pub(super) fn scratch(&mut self) -> Result<u32, Refused> {
+    /// The first of the `width` registers that a sequence computes into: `MATRIX_SCRATCH` for a
+    /// matrix instruction, one for a Turing F2FP's high half. Where the function was given them,
+    /// the first of those placed for it; at level 3 `width` taken at the instruction (from an even
+    /// one when `width` is more than one).
+    pub(super) fn scratch(&mut self, width: u32) -> Result<u32, Refused> {
         if let Some(r) = self.scratch_at_reg {
             return Ok(r);
         }
@@ -253,7 +266,7 @@ impl Ctx<'_> {
             if let Some(&r) = self.scratch_taken.get(&self.at) {
                 return Ok(r);
             }
-            let r = self.take(MATRIX_SCRATCH, None)?;
+            let r = self.take(width, None)?;
             self.scratch_taken.insert(self.at, r);
             return Ok(r);
         }
@@ -275,6 +288,8 @@ impl Ctx<'_> {
             let offset = (depth + 4 * slot_word as i32) as u32;
             Ok((1, offset))
         } else {
+            // A top-addressed frame with room to make keeps a base register loaded at entry;
+            // otherwise the top is loaded at this instruction.
             let top = self.frame_top(i, items)?;
             let borrow = self.borrow.as_ref().unwrap();
             let offset = (4 * slot_word).wrapping_sub(borrow.frame_bytes) & 0xFFFFFF;
@@ -296,12 +311,18 @@ impl Ctx<'_> {
         item.what_detail = detail;
         Ok(item)
     }
-    /// Level 3: the register holding the top of the frame at this instruction, loaded once.
+    /// Level 3: the register holding the top of the frame at this instruction, loaded there
+    /// (`base_reg` caches it only within the instruction; the walk clears it for the next one).
     pub(super) fn frame_top(&mut self, i: usize, items: &mut Vec<Item>) -> Result<u32, Refused> {
         if let Some(r) = self.base_reg {
             return Ok(r);
         }
-        let r = self.take(1, None)?;
+        // A top-addressed frame with room to make keeps one register for its base, so none is
+        // taken (the instruction may have none to give).
+        let r = match self.frame_base {
+            Some(base) => base,
+            None => self.take(1, None)?,
+        };
         self.base_reg = Some(r);
         let word = assemble::assemble(
             "mov__RCR_RC",
@@ -646,7 +667,7 @@ impl Ctx<'_> {
         use assemble::OpVal::Int;
         let asm = assemble::assemble;
         let lane = self.lane()?;
-        let t = self.scratch()?;
+        let t = self.scratch(MATRIX_SCRATCH)?;
         let q = self.q.ok_or_else(|| Refused("kept_for_rows without a plan".into()))?;
         let plan_kept = q.kept();
 
@@ -831,7 +852,7 @@ impl Ctx<'_> {
             None
         };
 
-        let s = self.scratch()?;
+        let s = self.scratch(MATRIX_SCRATCH)?;
         // The scoreboard for shuffles and loads: not the one the products use.
         let board = if result == ARRIVES { SEQUENCE } else { ARRIVES };
         let mut new: Vec<Item> = Vec::new();

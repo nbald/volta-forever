@@ -491,6 +491,14 @@ validator (in `toolkits/`), and the `vf` tool built (`cargo build --release -p v
 | `heldout-validate.sh` | translate and validate the held-out corpus, keeping why each function is refused | an hour with 40 processes | `reference/`, `toolkits/`, the corpus |
 | `fuzz.py` | damaged cubins: the two translators must agree | two and a half minutes for 20,000 mutants with 20 processes | `reference/`, `vf` tool, small cubins |
 
+Hand-made inputs for the translator and validator are in `tests/kernels/translate/`:
+`k_lepc.sm75.cubin` (a direct call whose return address is the `LEPC` before it, made by
+`make_lepc_cubin.py`), `k_half.sm75.cubin` (a Turing zero-fill load and an `F2FP.PACK_AB`, made by
+`make_half_cubin.py`), `k_tanh.sm75.cubin` (Turing's `MUFU.TANH`, from `k_tanh.ptx`),
+`k_uflo.imm.sm75.cubin` (the immediate form of `UFLO`, made by `make_uflo_imm.py`), and
+`k_fence.sm75.cubin` (a branch behind a fence, for the DRAIN rule of the validator). They are
+host-only: `run.sh` does not run them.
+
 ### The second translation, by every way to it (`tests/proxy/`)
 
 No GPU needed. A stand-in for NVIDIA's driver library, built by the test from C, refuses the
