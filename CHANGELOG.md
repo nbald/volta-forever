@@ -1,5 +1,11 @@
 # Changes
 
+## Unreleased
+
+### Fixed
+
+- Multi-architecture fat binaries that carry `sm_75` machine code alongside forward-compatibility PTX for a later generation only (e.g. PyTorch `2.17+cu135` built with `sm_75 ... sm_120+PTX`) previously retargeted the later-generation PTX instead of translating the `sm_75` machine code. Because that PTX was compiled with `__CUDA_ARCH__` set to the later generation, architecture-guarded kernels such as `fmha_cutlassF_f16_aligned_64x64_rf_sm75` were compiled into `FATAL:` stubs that returned early and left output tensors uninitialized (`NaN`). `Policy::adapt_fatbin` and `Policy::given_from` now prefer translating translatable machine code at or below the capability the program is told when the available PTX is from a strictly later generation.
+
 ## 0.1.7 (2026-12-01)
 
 ### Fixed
