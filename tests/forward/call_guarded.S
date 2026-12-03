@@ -1,3 +1,61 @@
+#if defined(__aarch64__)
+
+/* struct call_desc (AArch64):
+ *   void *guard;          0  first byte of the unreadable page
+ *   void *fn;             8  the function to call
+ *   long  n_stack;       16  number of 8-byte stack words (even)
+ *   long *stack_data;    24  array of n_stack longs to place on the stack
+ *   long  ireg[8];       32  x0..x7
+ *   double sreg[8];      96  d0..d7
+ */
+    .text
+    .globl call_at_guard
+    .type  call_at_guard,@function
+call_at_guard:
+    stp x29, x30, [sp, #-48]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+
+    mov x19, x0                 // desc
+    ldr x20, [x19, #0]          // guard
+    ldr x21, [x19, #16]         // n_stack
+    ldr x22, [x19, #24]         // stack_data
+
+    sub x9, x20, x21, lsl #3    // new sp = guard - 8 * n_stack
+    mov sp, x9
+
+    mov x10, #0
+1:  cmp x10, x21
+    b.hs 2f
+    ldr x11, [x22, x10, lsl #3]
+    str x11, [sp, x10, lsl #3]
+    add x10, x10, #1
+    b 1b
+2:
+    ldp d0, d1, [x19, #96]
+    ldp d2, d3, [x19, #112]
+    ldp d4, d5, [x19, #128]
+    ldp d6, d7, [x19, #144]
+
+    ldr x9, [x19, #8]           // fn
+    ldp x0, x1, [x19, #32]
+    ldp x2, x3, [x19, #48]
+    ldp x4, x5, [x19, #64]
+    ldp x6, x7, [x19, #80]
+    blr x9
+
+    mov sp, x29
+    ldp x21, x22, [sp, #32]
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #48
+    ret
+    .size call_at_guard,.-call_at_guard
+
+.section .note.GNU-stack,"",@progbits
+
+#else
+
 # Generic trampoline for the guarded-stack test.  Places exactly the right number of stack
 # words on a stack whose upper end is an unreadable page, sets up integer and SSE registers
 # from a descriptor struct, and calls the function.  Any read past the declared stack words
@@ -80,3 +138,5 @@ call_at_guard:
     .size  call_at_guard,.-call_at_guard
 
 .section .note.GNU-stack,"",@progbits
+
+#endif

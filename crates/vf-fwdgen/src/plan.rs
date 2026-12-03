@@ -110,26 +110,32 @@ pub struct Inputs<'a> {
     pub abi_classes: &'a BTreeMap<String, AbiClass>,
 }
 
-/// Exact number of 8-byte stack words that the System V x86-64 calling convention places on the
-/// stack for this function's parameters.  Integers and pointers go in the first 6 integer registers
-/// (rdi, rsi, rdx, rcx, r8, r9); floats and doubles go in the first 8 SSE registers (xmm0-7);
-/// structures by value go in registers when they fit (classification from `abi_classes`) or on the
-/// stack otherwise (MEMORY class, or not enough registers remain); the result is rounded up to an
-/// even number for 16-byte stack alignment.
+/// Exact number of 8-byte stack words that the calling convention places on the stack for this
+/// function's parameters, rounded up to an even number for 16-byte stack alignment.
 pub fn stack_words(
     proto: &Proto,
     sizes: &BTreeMap<String, usize>,
     abi_classes: &BTreeMap<String, AbiClass>,
 ) -> Result<usize, String> {
-    let mut int_left: usize = 6; // rdi, rsi, rdx, rcx, r8, r9
-    let mut sse_left: usize = 8; // xmm0 through xmm7
+    stack_words_for_arch(proto, sizes, abi_classes, cfg!(target_arch = "aarch64"))
+}
+
+/// Architecture-parameterized `stack_words` (`aarch64 = false` -> x86-64 System V, `true` -> AAPCS64).
+pub fn stack_words_for_arch(
+    proto: &Proto,
+    sizes: &BTreeMap<String, usize>,
+    abi_classes: &BTreeMap<String, AbiClass>,
+    aarch64: bool,
+) -> Result<usize, String> {
+    let mut int_left: usize = if aarch64 { 8 } else { 6 }; // x0..x7 / rdi..r9
+    let mut sse_left: usize = 8; // v0..v7 / xmm0..xmm7
     let mut words: usize = 0;
 
     for param in crate::protos::split_params(&proto.params) {
         let param = param.trim().to_string();
 
         // Classify the parameter.
-        match classify_param(&param, sizes, abi_classes)? {
+        match classify_param(&param, sizes, abi_classes, aarch64)? {
             ParamClass::Integer => {
                 if int_left > 0 {
                     int_left -= 1;
@@ -167,23 +173,24 @@ pub fn stack_words(
 enum ParamClass {
     /// A scalar integer or pointer: occupies 1 integer register.
     Integer,
-    /// A float or double: occupies 1 SSE register.
+    /// A float or double: occupies 1 SSE / FP register.
     Sse,
-    /// A by-value struct that fits in registers (≤ 16 bytes, classified by the ABI probe).
+    /// A by-value struct that fits in registers (classified by the ABI probe).
     Struct {
         int_regs: u8,
         sse_regs: u8,
         stack_size: usize,
     },
-    /// A by-value type that always goes on the stack (> 16 bytes, or classified as MEMORY).
+    /// A by-value type that always goes on the stack.
     Memory(usize),
 }
 
-/// Classify a parameter type for the System V x86-64 calling convention.
+/// Classify a parameter type for System V x86-64 or AAPCS64.
 fn classify_param(
     param: &str,
     sizes: &BTreeMap<String, usize>,
     abi_classes: &BTreeMap<String, AbiClass>,
+    aarch64: bool,
 ) -> Result<ParamClass, String> {
     let param = param.trim();
 
@@ -204,16 +211,14 @@ fn classify_param(
         )
     });
     if all_builtin && !words.is_empty() {
-        // float and double are SSE; long double is refused.
+        // float and double are SSE / FP; long double is refused.
         if words.contains(&"float") && !words.contains(&"double") {
             return Ok(ParamClass::Sse);
         }
         if words.contains(&"double") {
             let longs = words.iter().filter(|w| **w == "long").count();
             if longs > 0 {
-                // long double: on the stack, at a multiple of 16 bytes. The count here does not
-                // follow alignments (a word of padding may come before it), so it is refused
-                // and not miscounted; no function of the CUDA libraries takes one.
+                // long double: on the stack on x86-64 at 16-byte alignment (q0..q7 on AAPCS64).
                 return Err(format!(
                     "`{param}`: a long double on the stack is aligned to 16 bytes, which is not counted"
                 ));
@@ -231,8 +236,24 @@ fn classify_param(
         .copied()
         .ok_or_else(|| format!("size of `{param}` is not known"))?;
 
-    if size > 16 {
+    if !aarch64 && size > 16 {
         return Ok(ParamClass::Memory(size.div_ceil(8)));
+    }
+
+    if aarch64 && size > 16 {
+        // Under AAPCS64, composites > 16 bytes are passed by pointer (1 integer register) unless
+        // they are an HFA/HVA up to 4 FP/SIMD registers (<= 32 bytes).
+        if let Some(class) = abi_classes.get(&key)
+            && class.sse_regs > 0
+            && class.int_regs == 0
+        {
+            return Ok(ParamClass::Struct {
+                int_regs: 0,
+                sse_regs: class.sse_regs,
+                stack_size: size.div_ceil(8),
+            });
+        }
+        return Ok(ParamClass::Integer);
     }
 
     let class = abi_classes
@@ -619,7 +640,7 @@ mod tests {
 
     #[test]
     fn stack_words_with_integer_spill() {
-        // 8 integer params: first 6 in registers, last 2 on the stack → 2 words.
+        // 8 integer params: first 6 in registers on x86-64, last 2 on the stack -> 2 words.
         let sizes = BTreeMap::new();
         let abi = BTreeMap::new();
         let p = Proto {
@@ -627,12 +648,12 @@ mod tests {
             params: "int, int, int, int, int, int, int, int".into(),
             inline: false,
         };
-        assert_eq!(stack_words(&p, &sizes, &abi).unwrap(), 2);
+        assert_eq!(stack_words_for_arch(&p, &sizes, &abi, false).unwrap(), 2);
     }
 
     #[test]
     fn stack_words_with_struct_on_stack() {
-        // A large struct (> 16 bytes) always goes on the stack.
+        // A large struct (> 16 bytes) always goes on the stack on x86-64.
         let mut sizes = BTreeMap::new();
         sizes.insert("NppStreamContext".into(), 48usize);
         let mut abi = BTreeMap::new();
@@ -649,7 +670,7 @@ mod tests {
             inline: false,
         };
         // 3 int/ptr params in registers (rdi, rsi, rdx), NppStreamContext on stack: 48/8 = 6 words.
-        assert_eq!(stack_words(&p, &sizes, &abi).unwrap(), 6);
+        assert_eq!(stack_words_for_arch(&p, &sizes, &abi, false).unwrap(), 6);
     }
 
     #[test]
@@ -671,12 +692,12 @@ mod tests {
             inline: false,
         };
         // 5 params: all fit in 5 int registers, 0 on stack.
-        assert_eq!(stack_words(&p, &sizes, &abi).unwrap(), 0);
+        assert_eq!(stack_words_for_arch(&p, &sizes, &abi, false).unwrap(), 0);
     }
 
     #[test]
     fn stack_words_floats_past_eighth() {
-        // 10 doubles: 8 in SSE registers, 2 on the stack → 2 words.
+        // 10 doubles: 8 in SSE/FP registers, 2 on the stack -> 2 words on both x86-64 and AArch64.
         let sizes = BTreeMap::new();
         let abi = BTreeMap::new();
         let p = Proto {
@@ -684,7 +705,8 @@ mod tests {
             params: "double, double, double, double, double, double, double, double, double, double".into(),
             inline: false,
         };
-        assert_eq!(stack_words(&p, &sizes, &abi).unwrap(), 2);
+        assert_eq!(stack_words_for_arch(&p, &sizes, &abi, false).unwrap(), 2);
+        assert_eq!(stack_words_for_arch(&p, &sizes, &abi, true).unwrap(), 2);
     }
 
     #[test]
@@ -708,7 +730,7 @@ mod tests {
         };
         // Five in registers, the rectangle in two words, the next integer in the sixth register,
         // the last one in a word: three words, four with the stack kept at a multiple of 16 bytes.
-        assert_eq!(stack_words(&p, &sizes, &abi).unwrap(), 4);
+        assert_eq!(stack_words_for_arch(&p, &sizes, &abi, false).unwrap(), 4);
     }
 
     #[test]
@@ -722,5 +744,81 @@ mod tests {
             inline: false,
         };
         assert!(stack_words(&p, &sizes, &abi).is_err());
+    }
+
+    #[test]
+    fn aarch64_stack_words_follow_aapcs64_regs_and_large_struct_pointers() {
+        let mut sizes = BTreeMap::new();
+        sizes.insert("NppiSize".into(), 8usize);
+        sizes.insert("NppiPoint".into(), 8usize);
+        sizes.insert("NppStreamContext".into(), 48usize);
+        sizes.insert("Hfa3".into(), 24usize);
+        let mut abi = BTreeMap::new();
+        abi.insert(
+            "NppiSize".into(),
+            AbiClass {
+                int_regs: 1,
+                sse_regs: 0,
+            },
+        );
+        abi.insert(
+            "NppiPoint".into(),
+            AbiClass {
+                int_regs: 1,
+                sse_regs: 0,
+            },
+        );
+        abi.insert(
+            "NppStreamContext".into(),
+            AbiClass {
+                int_regs: 1,
+                sse_regs: 0,
+            },
+        );
+        abi.insert(
+            "Hfa3".into(),
+            AbiClass {
+                int_regs: 0,
+                sse_regs: 3,
+            },
+        );
+
+        // 8 integers fit in x0..x7; 9 integers spill 1 word -> 2 rounded to 16 B.
+        let p8 = Proto {
+            ret: "NppStatus".into(),
+            params: "int, int, int, int, int, int, int, int".into(),
+            inline: false,
+        };
+        assert_eq!(stack_words_for_arch(&p8, &sizes, &abi, true).unwrap(), 0);
+        let p9 = Proto {
+            ret: "NppStatus".into(),
+            params: "int, int, int, int, int, int, int, int, int".into(),
+            inline: false,
+        };
+        assert_eq!(stack_words_for_arch(&p9, &sizes, &abi, true).unwrap(), 2);
+
+        // 8 args ending with NppStreamContext (48 B): pointer fits in x7 -> 0 stack words.
+        let pmix = Proto {
+            ret: "NppStatus".into(),
+            params: "int *, int, int *, int, NppiSize, NppiSize, NppiPoint, NppStreamContext".into(),
+            inline: false,
+        };
+        assert_eq!(stack_words_for_arch(&pmix, &sizes, &abi, true).unwrap(), 0);
+
+        // 9 args ending with NppStreamContext: 8 fit in x0..x7, pointer spills to stack -> 2 words.
+        let plarge = Proto {
+            ret: "NppStatus".into(),
+            params: "int *, int, int *, int, int *, int, NppiSize, int, NppStreamContext".into(),
+            inline: false,
+        };
+        assert_eq!(stack_words_for_arch(&plarge, &sizes, &abi, true).unwrap(), 2);
+
+        // 3-double HFA (24 B) uses 3 FP regs (d0..d2): 0 stack words when V0..V7 have room.
+        let phfa = Proto {
+            ret: "NppStatus".into(),
+            params: "Hfa3, int".into(),
+            inline: false,
+        };
+        assert_eq!(stack_words_for_arch(&phfa, &sizes, &abi, true).unwrap(), 0);
     }
 }

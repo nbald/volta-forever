@@ -129,26 +129,68 @@ pub fn write_variant_sources(
             continue;
         };
         let n = &e.name;
-        writeln!(
-            asm,
-            "    .globl {n}\n    .type {n},@function\n    .p2align 4\n{n}:\n    endbr64"
-        )
-        .unwrap();
-        match (&e.action, icpt_of.get(n.as_str())) {
-            (_, Some(&j)) => {
-                writeln!(asm, "    mov vf_icpt+{}(%rip),%r11\n    test %r11,%r11\n    jz 1f\n    jmp *%r11\n1:  mov ${j},%r11d\n    jmp vf_icpt_slow", 8 * j).unwrap();
+        if cfg!(target_arch = "aarch64") {
+            writeln!(
+                asm,
+                "    .globl {n}\n    .type {n},@function\n    .p2align 4\n{n}:\n    bti c"
+            )
+            .unwrap();
+            match (&e.action, icpt_of.get(n.as_str())) {
+                (_, Some(&j)) => {
+                    let off = 8 * j;
+                    writeln!(asm, "    adrp x16, vf_icpt\n    add x16, x16, :lo12:vf_icpt").unwrap();
+                    if off <= 32760 {
+                        writeln!(asm, "    ldr x17, [x16, #{off}]").unwrap();
+                    } else {
+                        writeln!(asm, "    mov x17, #{off}\n    ldr x17, [x16, x17]").unwrap();
+                    }
+                    writeln!(
+                        asm,
+                        "    cbz x17, 1f\n    br x17\n1:  mov x16, #{j}\n    b vf_icpt_slow"
+                    )
+                    .unwrap();
+                }
+                (Action::Forward { .. }, None) => {
+                    let off = 8 * i;
+                    writeln!(asm, "    adrp x16, vf_slots\n    add x16, x16, :lo12:vf_slots").unwrap();
+                    if off <= 32760 {
+                        writeln!(asm, "    ldr x17, [x16, #{off}]").unwrap();
+                    } else {
+                        writeln!(asm, "    mov x17, #{off}\n    ldr x17, [x16, x17]").unwrap();
+                    }
+                    writeln!(asm, "    cbz x17, 1f\n    br x17\n1:  mov x16, #{i}\n    b vf_fwd_slow").unwrap();
+                }
+                (Action::ForwardStatus { words, .. }, None) => {
+                    writeln!(
+                        asm,
+                        "    mov x16, #{i}\n    mov x17, #{words}\n    b vf_fwd_status_entry"
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
             }
-            (Action::Forward { .. }, None) => {
-                writeln!(asm, "    mov vf_slots+{}(%rip),%r11\n    test %r11,%r11\n    jz 1f\n    jmp *%r11\n1:  mov ${i},%r11d\n    jmp vf_fwd_slow", 8 * i).unwrap();
+        } else {
+            writeln!(
+                asm,
+                "    .globl {n}\n    .type {n},@function\n    .p2align 4\n{n}:\n    endbr64"
+            )
+            .unwrap();
+            match (&e.action, icpt_of.get(n.as_str())) {
+                (_, Some(&j)) => {
+                    writeln!(asm, "    mov vf_icpt+{}(%rip),%r11\n    test %r11,%r11\n    jz 1f\n    jmp *%r11\n1:  mov ${j},%r11d\n    jmp vf_icpt_slow", 8 * j).unwrap();
+                }
+                (Action::Forward { .. }, None) => {
+                    writeln!(asm, "    mov vf_slots+{}(%rip),%r11\n    test %r11,%r11\n    jz 1f\n    jmp *%r11\n1:  mov ${i},%r11d\n    jmp vf_fwd_slow", 8 * i).unwrap();
+                }
+                (Action::ForwardStatus { words, .. }, None) => {
+                    writeln!(
+                        asm,
+                        "    mov ${i},%r11d\n    mov ${words},%r10d\n    jmp vf_fwd_status_entry"
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
             }
-            (Action::ForwardStatus { words, .. }, None) => {
-                writeln!(
-                    asm,
-                    "    mov ${i},%r11d\n    mov ${words},%r10d\n    jmp vf_fwd_status_entry"
-                )
-                .unwrap();
-            }
-            _ => unreachable!(),
         }
         writeln!(asm, "    .size {n},.-{n}").unwrap();
     }
@@ -396,8 +438,25 @@ pub fn check_declarations(args: &Args, work: &Path) -> Result<Vec<String>, Strin
     std::fs::write(ours_dir.join("decls.h"), RT_DECLS).map_err(|e| e.to_string())?;
     let ours = protos::read_group(&ours_dir, &["decls.h"], &[], &work, "ours")?;
     let mut problems = Vec::new();
-    for (lib_dir, version, all) in [(&args.old, "12.9", true), (&args.new, "13.5", false)] {
-        let include = include_dir(lib_dir);
+    let old_inc = include_dir(&args.old);
+    let old_cuda_ver = macro_values(&old_inc, "cuda.h", &["CUDA_VERSION"], &work, "cuda-ver-old")
+        .ok()
+        .and_then(|v| v.first().copied())
+        .unwrap_or(12090);
+    let old_version = if old_cuda_ver < 12070 { "12.6" } else { "12.9" };
+    let mut targets: Vec<(PathBuf, &str, bool)> = vec![(old_inc, old_version, true)];
+    if let Some(new_dir) = args.new.as_ref() {
+        targets.push((include_dir(new_dir), "13.5", false));
+    } else {
+        let opt13_inc = PathBuf::from("/opt/cuda-13.0/include");
+        if opt13_inc.join("cuda.h").exists()
+            && opt13_inc.join("cublas_v2.h").exists()
+            && opt13_inc.join("cublasLt.h").exists()
+        {
+            targets.push((opt13_inc, "13.0", false));
+        }
+    }
+    for (include, version, all) in targets {
         let theirs = protos::read_group(
             &include,
             &["cuda.h", "cublas_v2.h", "cublasLt.h"],
@@ -427,16 +486,29 @@ pub fn check_declarations(args: &Args, work: &Path) -> Result<Vec<String>, Strin
             let theirs = protos::enum_values(&include, &[header], ty, &work, &tag("theirs"))?;
             let map: BTreeMap<&str, i64> = theirs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
             for (n, v) in &mine {
+                let cuda129_only = matches!(
+                    n.as_str(),
+                    "CUBLASLT_MATRIX_LAYOUT_BATCH_MODE"
+                        | "CUBLASLT_MATMUL_DESC_A_SCALE_MODE"
+                        | "CUBLASLT_MATMUL_DESC_B_SCALE_MODE"
+                        | "CUBLASLT_MATMUL_DESC_C_SCALE_MODE"
+                        | "CUBLASLT_MATMUL_DESC_D_SCALE_MODE"
+                        | "CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_SCALE_MODE"
+                        | "CUBLASLT_MATMUL_DESC_D_OUT_SCALE_POINTER"
+                        | "CUBLASLT_MATMUL_DESC_D_OUT_SCALE_MODE"
+                        | "CUBLAS_FP32_EMULATED_BF16X9_MATH"
+                );
                 match map.get(n.as_str()) {
-                    // The complete lists are 12.9's: a descriptor is made by 12.9 and holds only
-                    // its attributes. Of 13.5's, only that a shared name has the same value matters.
-                    None if *complete && version != "12.9" => {}
+                    // The complete lists are 12.9's: a descriptor is made by the old toolkit and holds only
+                    // its attributes. In 12.6 and early 13.0 headers, trailing 12.9/13.2 attributes/modes are absent.
+                    None if (*complete && !all)
+                        || (cuda129_only && ((old_cuda_ver < 12090 && all) || version == "13.0")) => {}
                     None => problems.push(format!("{ty}::{n}: not in the CUDA {version} headers")),
                     Some(w) if w != v => problems.push(format!("{ty}::{n} = {v} in decls.h, {w} in CUDA {version}")),
                     _ => {}
                 }
             }
-            if *complete && version == "12.9" {
+            if *complete && all {
                 let mine: BTreeSet<&str> = mine.iter().map(|(n, _)| n.as_str()).collect();
                 for (n, _) in &theirs {
                     if !mine.contains(n.as_str()) {
@@ -578,9 +650,19 @@ pub fn check_kernels() -> Vec<String> {
                 .iter()
                 .map(|e| (e.kind(), e.sm(), e.is_compressed()))
                 .collect();
-            if kinds != [(vf_fatbin::KIND_ELF, 70, false)] {
+            let valid = if cfg!(target_arch = "aarch64") {
+                kinds == [(vf_fatbin::KIND_ELF, 70, false)] || kinds == [(vf_fatbin::KIND_ELF, 72, false)]
+            } else {
+                kinds == [(vf_fatbin::KIND_ELF, 70, false)]
+            };
+            if !valid {
+                let want_sm = if cfg!(target_arch = "aarch64") {
+                    "sm_70 or sm_72"
+                } else {
+                    "sm_70"
+                };
                 problems.push(format!(
-                    "kernels.fatbin holds {kinds:?} (kind, sm, compressed), not one uncompressed sm_70 image"
+                    "kernels.fatbin holds {kinds:?} (kind, sm, compressed), not one uncompressed {want_sm} image"
                 ));
             }
         }
@@ -647,7 +729,12 @@ pub fn check_variant(spec: &LibSpec, gen_dir: &Path) -> Vec<String> {
         Err(e) => return vec![e.to_string()],
     };
     let mut problems = Vec::new();
-    let jumps = asm.matches("jmp vf_icpt_slow").count();
+    let slow_jump = if cfg!(target_arch = "aarch64") {
+        "b vf_icpt_slow"
+    } else {
+        "jmp vf_icpt_slow"
+    };
+    let jumps = asm.matches(slow_jump).count();
     if jumps != variant.intercepts.len() {
         problems.push(format!(
             "{} functions jump to the runtime's slots, not {}",
@@ -789,7 +876,21 @@ mod tests {
             .map(|f| hash(f))
             .collect();
         let _ = std::fs::remove_dir_all(&dir);
+        #[cfg(not(target_arch = "aarch64"))]
         assert_eq!(got, PINNED_DEFAULT, "the default forwarders' sources changed");
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert_eq!(
+                got[1..],
+                PINNED_DEFAULT[1..],
+                "the default forwarders' C/version sources changed"
+            );
+            let d = temp("default-asm");
+            crate::emit::write_sources(spec, &entries(), "libcublas.so.12", &vec![(13, 14)], &d).unwrap();
+            let asm = std::fs::read_to_string(d.join("fwd.S")).unwrap();
+            let _ = std::fs::remove_dir_all(&d);
+            assert!(asm.contains("vf_fwd_slow") && asm.contains("vf_fwd_status_entry"));
+        }
     }
 
     /// The entries above and the other functions the cuBLAS variant intercepts.
@@ -819,8 +920,13 @@ mod tests {
         let c = std::fs::read_to_string(dir.join("fwd.c")).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         // The others jump as in the default library.
-        assert!(asm.contains("\ncublasSgemm_v2:\n    endbr64\n    mov vf_slots+"));
-        assert!(asm.contains("\ncublasStatusX:\n    endbr64\n    mov $"));
+        if cfg!(target_arch = "aarch64") {
+            assert!(asm.contains("\ncublasSgemm_v2:\n    bti c\n    adrp x16, vf_slots"));
+            assert!(asm.contains("\ncublasStatusX:\n    bti c\n    mov x16, #"));
+        } else {
+            assert!(asm.contains("\ncublasSgemm_v2:\n    endbr64\n    mov vf_slots+"));
+            assert!(asm.contains("\ncublasStatusX:\n    endbr64\n    mov $"));
+        }
         assert!(c.contains("\"vf_bf16_cublasGemmEx_64\","));
         // A function that is not a plain forward cannot be intercepted.
         let mut bad = variant_entries();

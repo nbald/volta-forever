@@ -33,9 +33,10 @@ pub fn run(args: &Args) -> Result<(), String> {
         problems.extend(bf16::check_kernels());
         if problems.is_empty() {
             println!(
-                "PASS  {}/{} (exports the runtime's functions only; nothing imported but libc; the kernels of kernels.manifest, sm_70 machine code only)",
+                "PASS  {}/{} (exports the runtime's functions only; nothing imported but libc; the kernels of kernels.manifest, sm_{} machine code only)",
                 bf16::DIR,
-                bf16::RUNTIME
+                bf16::RUNTIME,
+                if cfg!(target_arch = "aarch64") { 72 } else { 70 }
             );
         } else {
             failed += 1;
@@ -54,7 +55,10 @@ pub fn run(args: &Args) -> Result<(), String> {
 
 fn say(name: &str, problems: &[String], args: &Args, spec: &crate::libs::LibSpec) -> Result<usize, String> {
     if problems.is_empty() {
-        let new = elf::read(&args.new.join(spec.new_name))?;
+        let new = match args.new.as_ref() {
+            Some(dir) => elf::read(&dir.join(spec.new_name))?,
+            None => crate::synthesize_new_library(spec, &elf::read(&args.old.join(spec.old_name))?),
+        };
         println!(
             "PASS  {} ({} exports, versions and soname as in CUDA 13.5; loads; nothing imported but libc)",
             name,
@@ -80,7 +84,10 @@ fn check_library(
 ) -> Result<Vec<String>, String> {
     let mut problems: Vec<String> = Vec::new();
     {
-        let new = elf::read(&args.new.join(spec.new_name))?;
+        let new = match args.new.as_ref() {
+            Some(dir) => elf::read(&dir.join(spec.new_name))?,
+            None => crate::synthesize_new_library(spec, &elf::read(&args.old.join(spec.old_name))?),
+        };
         let old = elf::read(&args.old.join(spec.old_name))?;
         match elf::read(built_path) {
             Err(e) => problems.push(e),

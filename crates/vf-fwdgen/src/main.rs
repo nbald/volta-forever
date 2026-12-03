@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 
 pub struct Args {
     pub old: PathBuf,
-    pub new: PathBuf,
+    pub new: Option<PathBuf>,
     pub out: PathBuf,
     pub only: Option<Vec<String>>,
 }
@@ -51,7 +51,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     }
     Ok(Args {
         old: old.ok_or("--old is required")?,
-        new: new.ok_or("--new is required")?,
+        new,
         out: out.ok_or("--out is required")?,
         only,
     })
@@ -59,10 +59,43 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 
 pub fn selected<'a>(args: &Args) -> Result<Vec<&'a LibSpec>, String> {
     match &args.only {
-        None => Ok(LIBS.iter().collect()),
+        None if args.new.is_some() => Ok(LIBS.iter().filter(|l| !l.cuda12_self_only).collect()),
+        None => Ok(LIBS.iter().filter(|l| args.old.join(l.old_name).exists()).collect()),
         Some(keys) => keys
             .iter()
             .map(|k| LIBS.iter().find(|l| l.key == k).ok_or(format!("no library `{k}`")))
+            .collect(),
+    }
+}
+
+/// Synthesize the CUDA 13 export table from a CUDA 12 library when `--new` is omitted.
+pub fn synthesize_new_library(spec: &LibSpec, old: &elf::Library) -> elf::Library {
+    let map_ver = |v: &str| {
+        if v == spec.old_name {
+            spec.new_name.to_string()
+        } else {
+            v.to_string()
+        }
+    };
+    elf::Library {
+        soname: Some(spec.new_name.to_string()),
+        needed: old.needed.clone(),
+        exports: old
+            .exports
+            .iter()
+            .filter(|s| s.kind == elf::STT_FUNC)
+            .map(|s| elf::Symbol {
+                name: s.name.clone(),
+                version: s.version.as_deref().map(map_ver),
+                kind: s.kind,
+                weak: s.weak,
+            })
+            .collect(),
+        imports: Vec::new(),
+        verdefs: old
+            .verdefs
+            .iter()
+            .map(|(ndx, name, cnt)| (*ndx, map_ver(name), *cnt))
             .collect(),
     }
 }
@@ -110,12 +143,12 @@ pub struct StatusDiff {
     pub only_new: Vec<String>,
 }
 
-fn status_diff(spec: &LibSpec, args: &Args, work: &Path) -> Result<Option<StatusDiff>, String> {
+fn status_diff(spec: &LibSpec, args: &Args, new_include: &Path, work: &Path) -> Result<Option<StatusDiff>, String> {
     let Some(status) = &spec.status else { return Ok(None) };
     let group = spec.headers[0];
     let tag = |v: &str| format!("enum-{v}-{}", status.ty);
     let old = protos::enum_values(&include_dir(&args.old), group, status.ty, work, &tag("old"))?;
-    let new = protos::enum_values(&include_dir(&args.new), group, status.ty, work, &tag("new"))?;
+    let new = protos::enum_values(new_include, group, status.ty, work, &tag("new"))?;
     let old_map: BTreeMap<&str, i64> = old.iter().map(|(n, v)| (n.as_str(), *v)).collect();
     let new_map: BTreeMap<&str, i64> = new.iter().map(|(n, v)| (n.as_str(), *v)).collect();
     let mut diff = StatusDiff {
@@ -138,7 +171,12 @@ fn status_diff(spec: &LibSpec, args: &Args, work: &Path) -> Result<Option<Status
     Ok(Some(diff))
 }
 
-fn type_sizes(spec: &LibSpec, args: &Args, protos: &ProtoMap, work: &Path) -> Result<BTreeMap<String, usize>, String> {
+fn type_sizes(
+    spec: &LibSpec,
+    new_include: &Path,
+    protos: &ProtoMap,
+    work: &Path,
+) -> Result<BTreeMap<String, usize>, String> {
     let mut types = std::collections::BTreeSet::new();
     for p in protos.values() {
         for param in protos::split_params(&p.params) {
@@ -149,30 +187,18 @@ fn type_sizes(spec: &LibSpec, args: &Args, protos: &ProtoMap, work: &Path) -> Re
     }
     let types: Vec<String> = types.into_iter().collect();
     let headers: Vec<&str> = spec.headers.iter().flat_map(|g| g.iter().copied()).collect();
-    protos::type_sizes(
-        &include_dir(&args.new),
-        &headers,
-        &types,
-        work,
-        &format!("types-{}", spec.key),
-    )
+    protos::type_sizes(new_include, &headers, &types, work, &format!("types-{}", spec.key))
 }
 
 fn type_abi_classes(
     spec: &LibSpec,
-    args: &Args,
+    new_include: &Path,
     sizes: &BTreeMap<String, usize>,
     work: &Path,
 ) -> Result<BTreeMap<String, protos::AbiClass>, String> {
     let types: Vec<(String, usize)> = sizes.iter().map(|(t, s)| (t.clone(), *s)).collect();
     let headers: Vec<&str> = spec.headers.iter().flat_map(|g| g.iter().copied()).collect();
-    protos::type_abi_classes(
-        &include_dir(&args.new),
-        &headers,
-        &types,
-        work,
-        &format!("types-{}", spec.key),
-    )
+    protos::type_abi_classes(new_include, &headers, &types, work, &format!("types-{}", spec.key))
 }
 
 fn generate(args: &Args) -> Result<(), String> {
@@ -183,41 +209,75 @@ fn generate(args: &Args) -> Result<(), String> {
     let mut results = Vec::new();
     let mut variants = 0;
     for spec in selected(args)? {
-        let new = elf::read(&args.new.join(spec.new_name))?;
         let old = elf::read(&args.old.join(spec.old_name))?;
-        if new.soname.as_deref() != Some(spec.new_name) {
-            return Err(format!("{}: SONAME is {:?}", spec.new_name, new.soname));
-        }
-        let new_protos = cache.get(spec, &include_dir(&args.new), &headers_dir)?;
-        let old_protos = cache.get(spec, &include_dir(&args.old), &headers_dir)?;
-        let diff = status_diff(spec, args, &headers_dir)?;
-        let renumber = diff.as_ref().is_some_and(|d| !d.renumbered.is_empty());
-        // The stack a call's arguments take is needed where the returned status is renumbered.
-        let (sizes, abi_classes) = if renumber {
-            let s = type_sizes(spec, args, &new_protos, &headers_dir)?;
-            let ac = type_abi_classes(spec, args, &s, &headers_dir)?;
-            (s, ac)
+        let (new, new_include, diff, entries) = if let Some(new_dir) = args.new.as_ref() {
+            let new = elf::read(&new_dir.join(spec.new_name))?;
+            if new.soname.as_deref() != Some(spec.new_name) {
+                return Err(format!("{}: SONAME is {:?}", spec.new_name, new.soname));
+            }
+            let new_inc = include_dir(new_dir);
+            let new_protos = cache.get(spec, &new_inc, &headers_dir)?;
+            let old_protos = cache.get(spec, &include_dir(&args.old), &headers_dir)?;
+            let diff = status_diff(spec, args, &new_inc, &headers_dir)?;
+            let renumber = diff.as_ref().is_some_and(|d| !d.renumbered.is_empty());
+            let (sizes, abi_classes) = if renumber {
+                let s = type_sizes(spec, &new_inc, &new_protos, &headers_dir)?;
+                let ac = type_abi_classes(spec, &new_inc, &s, &headers_dir)?;
+                (s, ac)
+            } else {
+                (BTreeMap::new(), BTreeMap::new())
+            };
+            let inputs = plan::Inputs {
+                spec,
+                new: &new,
+                old: &old,
+                new_protos: &new_protos,
+                old_protos: &old_protos,
+                renumber,
+                sizes: &sizes,
+                abi_classes: &abi_classes,
+            };
+            let entries = plan::plan(&inputs)?;
+            let status_args = plan::status_arguments(&inputs, &entries);
+            if !status_args.is_empty() {
+                return Err(format!(
+                    "{}: functions take the renumbered status as an argument without an adapter: {status_args:?}",
+                    spec.new_name
+                ));
+            }
+            (new, new_inc, diff, entries)
         } else {
-            (BTreeMap::new(), BTreeMap::new())
+            let new = synthesize_new_library(spec, &old);
+            let old_names: std::collections::BTreeSet<&str> = old.exports.iter().map(|s| s.name.as_str()).collect();
+            let entries: Vec<plan::Entry> = new
+                .exports
+                .iter()
+                .map(|sym| {
+                    let target = if spec.key == "cudart" {
+                        match sym.name.as_str() {
+                            "cudaMemPrefetchAsync" if old_names.contains("cudaMemPrefetchAsync_v2") => {
+                                "cudaMemPrefetchAsync_v2".to_string()
+                            }
+                            "cudaMemPrefetchAsync_ptsz" if old_names.contains("cudaMemPrefetchAsync_v2_ptsz") => {
+                                "cudaMemPrefetchAsync_v2_ptsz".to_string()
+                            }
+                            "cudaMemAdvise" if old_names.contains("cudaMemAdvise_v2") => "cudaMemAdvise_v2".to_string(),
+                            _ => sym.name.clone(),
+                        }
+                    } else {
+                        sym.name.clone()
+                    };
+                    plan::Entry {
+                        name: sym.name.clone(),
+                        version: sym.version.clone(),
+                        action: plan::Action::Forward { target },
+                        adapted: None,
+                        note: None,
+                    }
+                })
+                .collect();
+            (new, include_dir(&args.old), None, entries)
         };
-        let inputs = plan::Inputs {
-            spec,
-            new: &new,
-            old: &old,
-            new_protos: &new_protos,
-            old_protos: &old_protos,
-            renumber,
-            sizes: &sizes,
-            abi_classes: &abi_classes,
-        };
-        let entries = plan::plan(&inputs)?;
-        let status_args = plan::status_arguments(&inputs, &entries);
-        if !status_args.is_empty() {
-            return Err(format!(
-                "{}: functions take the renumbered status as an argument without an adapter: {status_args:?}",
-                spec.new_name
-            ));
-        }
         let renumbering: emit::Renumbering = diff
             .as_ref()
             .map(|d| d.renumbered.iter().map(|(_, o, n)| (*o, *n)).collect())
@@ -227,7 +287,7 @@ fn generate(args: &Args) -> Result<(), String> {
         let slots = emit::write_sources(spec, &entries, &target, &renumbering, &dir)?;
         emit::write_status_source(spec, &dir)?;
         report::write_manifest(&dir, &entries)?;
-        emit::build(spec, &entries, &dir, &include_dir(&args.new), &args.out)?;
+        emit::build(spec, &entries, &dir, &new_include, &args.out)?;
         eprintln!("built {} ({} exports, {slots} jumps)", spec.new_name, entries.len());
         if let Some(variant) = bf16::variant_of(spec.key) {
             if variants == 0 {
@@ -244,13 +304,7 @@ fn generate(args: &Args) -> Result<(), String> {
             let n = bf16::write_variant_sources(spec, variant, &entries, &target, &renumbering, &vdir)?;
             emit::write_status_source(spec, &vdir)?;
             report::write_manifest(&vdir, &entries)?;
-            emit::build(
-                spec,
-                &entries,
-                &vdir,
-                &include_dir(&args.new),
-                &args.out.join(bf16::DIR),
-            )?;
+            emit::build(spec, &entries, &vdir, &new_include, &args.out.join(bf16::DIR))?;
             eprintln!(
                 "built {}/{} ({n} functions for the bf16 runtime)",
                 bf16::DIR,
@@ -283,7 +337,7 @@ fn main() {
         Some("generate") => parse_args(&args[1..]).and_then(|a| generate(&a)),
         Some("verify") => parse_args(&args[1..]).and_then(|a| verify::run(&a)),
         Some("list") if args.len() == 1 => {
-            for spec in libs::LIBS {
+            for spec in libs::LIBS.iter().filter(|l| !l.cuda12_self_only) {
                 println!("{}", spec.new_name);
             }
             Ok(())
@@ -302,7 +356,7 @@ fn main() {
             }
         }
         _ => Err(
-            "usage: vf-fwdgen (generate|verify) --old DIR --new DIR --out DIR [--only key,key]\n       vf-fwdgen list\n       vf-fwdgen check-bf16 DIR"
+            "usage: vf-fwdgen (generate|verify) --old DIR [--new DIR] --out DIR [--only key,key]\n       vf-fwdgen list\n       vf-fwdgen check-bf16 DIR"
                 .to_string(),
         ),
     };

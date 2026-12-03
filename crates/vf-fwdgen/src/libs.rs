@@ -27,6 +27,8 @@ pub struct LibSpec {
     pub status_prefixes: &'static [&'static str],
     /// The library has a `...ForStream` family that the 12.9 library answers without the stream.
     pub for_stream: bool,
+    /// Present in CUDA 12 self-forward mode only (not in the CUDA 13.5 redist set).
+    pub cuda12_self_only: bool,
 }
 
 const NPP: &[&[&str]] = &[&["npp.h"]];
@@ -46,11 +48,42 @@ macro_rules! npp {
             rename_prefix: None,
             status_prefixes: &["nppi", "npps"],
             for_stream: false,
+            cuda12_self_only: false,
         }
     };
 }
 
 pub const LIBS: &[LibSpec] = &[
+    LibSpec {
+        key: "cudart",
+        new_name: "libcudart.so.13",
+        old_name: "libcudart.so.12",
+        headers: &[&["cuda_runtime_api.h"]],
+        defines: &[],
+        status: Some(Status {
+            ty: "cudaError_t",
+            not_supported: "cudaErrorNotSupported",
+        }),
+        rename_prefix: None,
+        status_prefixes: &["cuda"],
+        for_stream: false,
+        cuda12_self_only: true,
+    },
+    LibSpec {
+        key: "cudnn",
+        new_name: "libcudnn.so.9",
+        old_name: "libcudnn.so.9",
+        headers: &[&["cudnn.h"]],
+        defines: &[],
+        status: Some(Status {
+            ty: "cudnnStatus_t",
+            not_supported: "CUDNN_STATUS_NOT_SUPPORTED",
+        }),
+        rename_prefix: None,
+        status_prefixes: &["cudnn"],
+        for_stream: false,
+        cuda12_self_only: true,
+    },
     LibSpec {
         key: "cublas",
         new_name: "libcublas.so.13",
@@ -64,6 +97,7 @@ pub const LIBS: &[LibSpec] = &[
         rename_prefix: None,
         status_prefixes: &["cublas"],
         for_stream: false,
+        cuda12_self_only: false,
     },
     LibSpec {
         key: "cublasLt",
@@ -78,6 +112,7 @@ pub const LIBS: &[LibSpec] = &[
         rename_prefix: None,
         status_prefixes: &["cublasLt"],
         for_stream: true,
+        cuda12_self_only: false,
     },
     LibSpec {
         key: "cufft",
@@ -93,6 +128,7 @@ pub const LIBS: &[LibSpec] = &[
         rename_prefix: None,
         status_prefixes: &["cufft"],
         for_stream: false,
+        cuda12_self_only: false,
     },
     LibSpec {
         key: "cufftw",
@@ -105,6 +141,7 @@ pub const LIBS: &[LibSpec] = &[
         rename_prefix: None,
         status_prefixes: &[],
         for_stream: false,
+        cuda12_self_only: false,
     },
     LibSpec {
         key: "cusolver",
@@ -124,6 +161,7 @@ pub const LIBS: &[LibSpec] = &[
         rename_prefix: None,
         status_prefixes: &["cusolver"],
         for_stream: false,
+        cuda12_self_only: false,
     },
     LibSpec {
         key: "cusolverMg",
@@ -138,6 +176,7 @@ pub const LIBS: &[LibSpec] = &[
         rename_prefix: None,
         status_prefixes: &["cusolverMg"],
         for_stream: false,
+        cuda12_self_only: false,
     },
     LibSpec {
         key: "cusparse",
@@ -152,6 +191,7 @@ pub const LIBS: &[LibSpec] = &[
         rename_prefix: None,
         status_prefixes: &["cusparse"],
         for_stream: false,
+        cuda12_self_only: false,
     },
     LibSpec {
         key: "curand",
@@ -167,6 +207,7 @@ pub const LIBS: &[LibSpec] = &[
         rename_prefix: None,
         status_prefixes: &["curand"],
         for_stream: false,
+        cuda12_self_only: false,
     },
     npp!("nppc", "libnppc.so.13", "libnppc.so.12"),
     npp!("nppial", "libnppial.so.13", "libnppial.so.12"),
@@ -192,6 +233,7 @@ pub const LIBS: &[LibSpec] = &[
         rename_prefix: None,
         status_prefixes: &["nvjpeg"],
         for_stream: false,
+        cuda12_self_only: false,
     },
     LibSpec {
         key: "nvrtc",
@@ -207,6 +249,7 @@ pub const LIBS: &[LibSpec] = &[
         rename_prefix: None,
         status_prefixes: &["nvrtc", "__nvrtc"],
         for_stream: false,
+        cuda12_self_only: false,
     },
     LibSpec {
         key: "nvrtc-builtins",
@@ -218,5 +261,6 @@ pub const LIBS: &[LibSpec] = &[
         rename_prefix: Some(("__nvrtc_builtins__13_5_", "__nvrtc_builtins__12_9_")),
         status_prefixes: &[],
         for_stream: false,
+        cuda12_self_only: false,
     },
 ];

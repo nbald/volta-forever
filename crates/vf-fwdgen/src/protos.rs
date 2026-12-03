@@ -183,8 +183,10 @@ pub fn type_abi_classes(
     };
 
     for (ty, size) in types {
-        // Types larger than 16 bytes are always MEMORY (ABI rule): no probe needed.
-        if *size > 16 {
+        // On x86-64 System V, types larger than 16 bytes are always MEMORY (ABI rule).
+        // On AAPCS64, composites > 16 bytes are either passed by pointer in one integer
+        // register or, if an HFA/HVA up to 32 bytes, in FP/SIMD registers.
+        if !cfg!(target_arch = "aarch64") && *size > 16 {
             classes.insert(
                 ty.clone(),
                 AbiClass {
@@ -197,13 +199,14 @@ pub fn type_abi_classes(
         let m = mangle(ty);
         // Probe A: how many integer registers does T consume?
         // After T, the next long argument `m` lands in the first free integer register.
-        // The function just returns m, so the assembly is `movq %REG, %rax; ret`.
-        //   %rdi → T consumed 0 int regs     %rsi → 1     %rdx → 2
+        //   x86-64: %rdi -> 0, %rsi -> 1, %rdx -> 2
+        //   AArch64: x0 (no mov needed) -> 0, x1 -> 1, ...
         code.push_str(&format!(
             "__attribute__((noipa)) long vf_abi_a_{m}({ty} x, long m) {{ (void)x; return m; }}\n"
         ));
-        // Probe B: how many SSE registers does T consume?
-        //   %xmm0 → 0     %xmm1 → 1     %xmm2 → 2
+        // Probe B: how many SSE / FP registers does T consume?
+        //   x86-64: %xmm0 -> 0, %xmm1 -> 1, %xmm2 -> 2
+        //   AArch64: d0 -> 0, d1 -> 1, d2 -> 2, ...
         code.push_str(&format!(
             "__attribute__((noipa)) long vf_abi_b_{m}({ty} x, double d) {{ (void)x; long r; __builtin_memcpy(&r, &d, 8); return r; }}\n"
         ));
@@ -224,14 +227,22 @@ pub fn type_abi_classes(
     let asm = std::fs::read_to_string(&asm_path).map_err(|e| e.to_string())?;
 
     for (ty, size) in types {
-        if *size > 16 {
+        if !cfg!(target_arch = "aarch64") && *size > 16 {
             continue; // already classified
         }
         let m = mangle(ty);
-        let int_regs = abi_probe_int_regs(&asm, &format!("vf_abi_a_{m}"))
-            .map_err(|e| format!("ABI classification of `{ty}` (int regs): {e}"))?;
-        let sse_regs = abi_probe_sse_regs(&asm, &format!("vf_abi_b_{m}"))
-            .map_err(|e| format!("ABI classification of `{ty}` (SSE regs): {e}"))?;
+        let int_regs = if cfg!(target_arch = "aarch64") {
+            abi_probe_int_regs_aarch64(&asm, &format!("vf_abi_a_{m}"))
+        } else {
+            abi_probe_int_regs(&asm, &format!("vf_abi_a_{m}"))
+        }
+        .map_err(|e| format!("ABI classification of `{ty}` (int regs): {e}"))?;
+        let sse_regs = if cfg!(target_arch = "aarch64") {
+            abi_probe_sse_regs_aarch64(&asm, &format!("vf_abi_b_{m}"))
+        } else {
+            abi_probe_sse_regs(&asm, &format!("vf_abi_b_{m}"))
+        }
+        .map_err(|e| format!("ABI classification of `{ty}` (SSE regs): {e}"))?;
         if int_regs == 0 && sse_regs == 0 {
             // Size ≤ 16 but classified as MEMORY (e.g. contains long double or x87 member).
             // Fine: it goes on the stack.
@@ -294,6 +305,53 @@ fn abi_probe_sse_regs(asm: &str, name: &str) -> Result<u8, String> {
         }
     }
     Err(format!("cannot determine SSE register usage from assembly of {name}"))
+}
+
+/// Parse AArch64 assembly of a probe-A function (`return m` where `m` follows `T`) to find how many
+/// general-purpose registers `T` consumed under AAPCS64 (`0..=4`).
+pub(crate) fn abi_probe_int_regs_aarch64(asm: &str, name: &str) -> Result<u8, String> {
+    let body = extract_function_body(asm, name)?;
+    for line in body.lines() {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix("mov").map(str::trim_start) else {
+            continue;
+        };
+        if let Some((dst, src)) = rest.split_once(',') {
+            let (dst, src) = (dst.trim(), src.trim());
+            if dst == "x0"
+                && let Some(reg) = src.strip_prefix('x').and_then(|n| n.parse::<u8>().ok())
+                && reg <= 4
+            {
+                return Ok(reg);
+            }
+        }
+    }
+    // If T consumed 0 integer registers (e.g. an HFA), `m` is already in `x0` and GCC emits no `mov`.
+    Ok(0)
+}
+
+/// Parse AArch64 assembly of a probe-B function (`return *(long *)&d` where `d` follows `T`) to find
+/// how many FP/SIMD registers `T` consumed under AAPCS64 (`fmov x0, dN` -> `N`).
+pub(crate) fn abi_probe_sse_regs_aarch64(asm: &str, name: &str) -> Result<u8, String> {
+    let body = extract_function_body(asm, name)?;
+    for line in body.lines() {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix("fmov").map(str::trim_start) else {
+            continue;
+        };
+        if let Some((dst, src)) = rest.split_once(',') {
+            let (dst, src) = (dst.trim(), src.trim());
+            if dst == "x0"
+                && let Some(reg) = src.strip_prefix('d').and_then(|n| n.parse::<u8>().ok())
+                && reg <= 7
+            {
+                return Ok(reg);
+            }
+        }
+    }
+    Err(format!(
+        "cannot determine AArch64 FP register usage from assembly of {name}"
+    ))
 }
 
 /// Extract the instructions of a function from GCC's assembly output (between the label and ret).
@@ -482,5 +540,40 @@ mod tests {
         assert_eq!(enumerator_names(text, "Status_t").unwrap(), ["A", "B", "C"]);
         let tagged = "enum st { P = 1, Q }; typedef enum st st_t;";
         assert_eq!(enumerator_names(tagged, "st_t").unwrap(), ["P", "Q"]);
+    }
+
+    #[test]
+    fn aarch64_abi_probe_parses_int_and_fp_regs() {
+        let asm = "\
+vf_abi_a_hfa:\n\
+.LFB0:\n\
+\t.cfi_startproc\n\
+\tsub\tsp, sp, #32\n\
+\tadd\tsp, sp, 32\n\
+\tret\n\
+vf_abi_a_small:\n\
+.LFB1:\n\
+\tmov\tx0, x1\n\
+\tret\n\
+vf_abi_a_two:\n\
+.LFB2:\n\
+\tbti\tc\n\
+\tmov\tx0, x2\n\
+\tret\n\
+vf_abi_b_small:\n\
+.LFB3:\n\
+\tfmov\tx0, d0\n\
+\tret\n\
+vf_abi_b_hfa3:\n\
+.LFB4:\n\
+\tsub\tsp, sp, #32\n\
+\tfmov\tx0, d3\n\
+\tadd\tsp, sp, 32\n\
+\tret\n";
+        assert_eq!(abi_probe_int_regs_aarch64(asm, "vf_abi_a_hfa").unwrap(), 0);
+        assert_eq!(abi_probe_int_regs_aarch64(asm, "vf_abi_a_small").unwrap(), 1);
+        assert_eq!(abi_probe_int_regs_aarch64(asm, "vf_abi_a_two").unwrap(), 2);
+        assert_eq!(abi_probe_sse_regs_aarch64(asm, "vf_abi_b_small").unwrap(), 0);
+        assert_eq!(abi_probe_sse_regs_aarch64(asm, "vf_abi_b_hfa3").unwrap(), 3);
     }
 }

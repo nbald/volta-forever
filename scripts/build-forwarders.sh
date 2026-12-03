@@ -18,8 +18,32 @@ only=${2:+--only $2}
 cd "$root"
 "$cargo" build --release -p vf-fwdgen
 gen=$CARGO_TARGET_DIR/release/vf-fwdgen
-# shellcheck disable=SC2086
-"$gen" generate --old toolkits/cuda-12.9.2/lib --new toolkits/cuda-13.5.0/lib --out "$out" $only
-# shellcheck disable=SC2086
-"$gen" verify --old toolkits/cuda-12.9.2/lib --new toolkits/cuda-13.5.0/lib --out "$out" $only
+if [ -d "$root/toolkits/cuda-12.9.2/lib" ] && [ -d "$root/toolkits/cuda-13.5.0/lib" ]; then
+    # shellcheck disable=SC2086
+    "$gen" generate --old toolkits/cuda-12.9.2/lib --new toolkits/cuda-13.5.0/lib --out "$out" $only
+    # shellcheck disable=SC2086
+    "$gen" verify --old toolkits/cuda-12.9.2/lib --new toolkits/cuda-13.5.0/lib --out "$out" $only
+else
+    old_dir=${VF_CUDA12:-}
+    if [ -z "$old_dir" ]; then
+        for d in /usr/local/cuda-12.6/lib64 /usr/local/cuda-12.9/lib64 /usr/local/cuda/lib64; do
+            if [ -d "$d" ] && [ -f "$d/libcublas.so.12" ]; then
+                old_dir=$d
+                break
+            fi
+        done
+    fi
+    if [ -z "$old_dir" ]; then
+        echo "build-forwarders: no CUDA 12/13 toolkits or CUDA 12.6 lib64 found" >&2
+        exit 2
+    fi
+    default_only=${2:-cudart,cublas,cublasLt,cufft,curand,cusolver,cusparse,nvrtc,cudnn}
+    # shellcheck disable=SC2086
+    "$gen" generate --old "$old_dir" --out "$out" --only "$default_only"
+    # shellcheck disable=SC2086
+    "$gen" verify --old "$old_dir" --out "$out" --only "$default_only"
+fi
+if [ -d "$out/bf16tc" ]; then
+    "$gen" check-bf16 "$out/bf16tc"
+fi
 echo "forwarders in $out (report: $out/REPORT.txt)"

@@ -151,8 +151,8 @@ pub fn parse(b: &[u8]) -> Result<Library, String> {
         let info = b[o + 4];
         let shndx = u16_at(b, o + 6)?;
         let (kind, bind) = (info & 15, info >> 4);
-        if shndx == 0xfff1 {
-            continue; // the version nodes themselves
+        if shndx == 0xfff1 || bind == 0 || name.is_empty() {
+            continue; // version nodes, local section entries, or unnamed symbols
         }
         let ver_index = match versym {
             Some(v) => u16_at(b, v.offset + i * 2)?,
@@ -190,7 +190,16 @@ mod tests {
 
     #[test]
     fn reads_the_system_libc() {
-        let lib = read(Path::new("/lib/x86_64-linux-gnu/libc.so.6")).unwrap();
+        let libc_path = [
+            "/lib/x86_64-linux-gnu/libc.so.6",
+            "/usr/lib/libc.so.6",
+            "/lib/aarch64-linux-gnu/libc.so.6",
+        ]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.exists())
+        .expect("system libc.so.6 not found");
+        let lib = read(libc_path).unwrap();
         assert_eq!(lib.soname.as_deref(), Some("libc.so.6"));
         let malloc = lib.exports.iter().find(|s| s.name == "malloc").unwrap();
         assert_eq!(malloc.kind, STT_FUNC);

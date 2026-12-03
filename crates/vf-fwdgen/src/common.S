@@ -1,10 +1,84 @@
 # The part of the library shared by all jumps: binding a function on its first call.
 #
 # Every function jumps through a slot that starts empty (.bss). The first call finds the slot empty,
-# arrives here with the slot's number in r11, and gets the address from vf_fwd_resolve (dlsym on the
-# 12.9 library, loaded on the first call of any function). The registers that carry arguments are
-# kept, so the function is then entered as if it had been called directly: a jump, not a call, so
-# that arguments on the stack, structures by value and variable argument lists pass unchanged.
+# arrives here with the slot's number, and gets the address from vf_fwd_resolve (dlsym on the
+# target CUDA 12 library, loaded on the first call of any function). The registers that carry
+# arguments are kept, so the function is then entered as if it had been called directly: a jump,
+# not a call, so that arguments on the stack, structures by value and variable argument lists pass
+# unchanged.
+
+#if defined(__aarch64__)
+
+    .hidden vf_fwd_bind
+    .type vf_fwd_bind,@function
+vf_fwd_bind:
+    sub sp, sp, #208
+    stp x0, x1, [sp, #0]
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    stp x6, x7, [sp, #48]
+    stp x8, x30, [sp, #64]
+    stp q0, q1, [sp, #80]
+    stp q2, q3, [sp, #112]
+    stp q4, q5, [sp, #144]
+    stp q6, q7, [sp, #176]
+    mov x0, x16
+    bl vf_fwd_resolve
+    mov x17, x0
+    ldp q6, q7, [sp, #176]
+    ldp q4, q5, [sp, #144]
+    ldp q2, q3, [sp, #112]
+    ldp q0, q1, [sp, #80]
+    ldp x8, x30, [sp, #64]
+    ldp x6, x7, [sp, #48]
+    ldp x4, x5, [sp, #32]
+    ldp x2, x3, [sp, #16]
+    ldp x0, x1, [sp, #0]
+    add sp, sp, #208
+    ret
+    .size vf_fwd_bind,.-vf_fwd_bind
+
+    .hidden vf_fwd_slow
+    .type vf_fwd_slow,@function
+vf_fwd_slow:
+    stp x29, x30, [sp, #-16]!
+    bl vf_fwd_bind
+    ldp x29, x30, [sp], #16
+    br x17
+    .size vf_fwd_slow,.-vf_fwd_slow
+
+    .hidden vf_fwd_status_entry
+    .type vf_fwd_status_entry,@function
+vf_fwd_status_entry:
+    stp x29, x30, [sp, #-32]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    mov x19, x17
+    adrp x9, vf_slots
+    add x9, x9, :lo12:vf_slots
+    ldr x20, [x9, x16, lsl #3]
+    cbnz x20, 1f
+    bl vf_fwd_bind
+    mov x20, x17
+1:  sub sp, sp, x19, lsl #3
+    mov x9, #0
+2:  cmp x9, x19
+    b.hs 3f
+    add x10, x29, #32
+    ldr x11, [x10, x9, lsl #3]
+    str x11, [sp, x9, lsl #3]
+    add x9, x9, #1
+    b 2b
+3:  blr x20
+    bl vf_fwd_xlat
+    mov sp, x29
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #32
+    ret
+    .size vf_fwd_status_entry,.-vf_fwd_status_entry
+    .hidden vf_fwd_xlat
+
+#else
 
 # On entry r11 = slot number, rsp % 16 == 8 (after a call). Returns the function's address in r11 and
 # keeps every register that carries an argument, and r10.
@@ -96,3 +170,5 @@ vf_fwd_status_entry:
     ret
     .size vf_fwd_status_entry,.-vf_fwd_status_entry
     .hidden vf_fwd_xlat
+
+#endif

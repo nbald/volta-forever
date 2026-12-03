@@ -90,6 +90,10 @@ pub fn version_script(spec: &LibSpec, entries: &[Entry]) -> String {
     out
 }
 
+fn cudart_prop_adapter_needed(spec: &LibSpec, name: &str) -> bool {
+    spec.key == "cudart" && matches!(name, "cudaGetDeviceProperties" | "cudaGetDeviceProperties_v2")
+}
+
 pub fn write_sources(
     spec: &LibSpec,
     entries: &[Entry],
@@ -102,6 +106,9 @@ pub fn write_sources(
     let mut slot_of: BTreeMap<&str, usize> = BTreeMap::new();
     let mut targets: Vec<(&str, Option<&str>)> = Vec::new(); // (target name, note)
     for e in entries {
+        if cudart_prop_adapter_needed(spec, &e.name) {
+            continue;
+        }
         if let Action::Forward { target } | Action::ForwardStatus { target, .. } = &e.action {
             slot_of.insert(&e.name, targets.len());
             targets.push((target, e.note.as_deref()));
@@ -116,23 +123,51 @@ pub fn write_sources(
             continue;
         };
         let n = &e.name;
-        writeln!(
-            asm,
-            "    .globl {n}\n    .type {n},@function\n    .p2align 4\n{n}:\n    endbr64"
-        )
-        .unwrap();
-        match &e.action {
-            Action::Forward { .. } => {
-                writeln!(asm, "    mov vf_slots+{}(%rip),%r11\n    test %r11,%r11\n    jz 1f\n    jmp *%r11\n1:  mov ${i},%r11d\n    jmp vf_fwd_slow", 8 * i).unwrap();
+        if cfg!(target_arch = "aarch64") {
+            writeln!(
+                asm,
+                "    .globl {n}\n    .type {n},@function\n    .p2align 4\n{n}:\n    bti c"
+            )
+            .unwrap();
+            match &e.action {
+                Action::Forward { .. } => {
+                    let off = 8 * i;
+                    writeln!(asm, "    adrp x16, vf_slots\n    add x16, x16, :lo12:vf_slots").unwrap();
+                    if off <= 32760 {
+                        writeln!(asm, "    ldr x17, [x16, #{off}]").unwrap();
+                    } else {
+                        writeln!(asm, "    mov x17, #{off}\n    ldr x17, [x16, x17]").unwrap();
+                    }
+                    writeln!(asm, "    cbz x17, 1f\n    br x17\n1:  mov x16, #{i}\n    b vf_fwd_slow").unwrap();
+                }
+                Action::ForwardStatus { words, .. } => {
+                    writeln!(
+                        asm,
+                        "    mov x16, #{i}\n    mov x17, #{words}\n    b vf_fwd_status_entry"
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
             }
-            Action::ForwardStatus { words, .. } => {
-                writeln!(
-                    asm,
-                    "    mov ${i},%r11d\n    mov ${words},%r10d\n    jmp vf_fwd_status_entry"
-                )
-                .unwrap();
+        } else {
+            writeln!(
+                asm,
+                "    .globl {n}\n    .type {n},@function\n    .p2align 4\n{n}:\n    endbr64"
+            )
+            .unwrap();
+            match &e.action {
+                Action::Forward { .. } => {
+                    writeln!(asm, "    mov vf_slots+{}(%rip),%r11\n    test %r11,%r11\n    jz 1f\n    jmp *%r11\n1:  mov ${i},%r11d\n    jmp vf_fwd_slow", 8 * i).unwrap();
+                }
+                Action::ForwardStatus { words, .. } => {
+                    writeln!(
+                        asm,
+                        "    mov ${i},%r11d\n    mov ${words},%r10d\n    jmp vf_fwd_status_entry"
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
             }
-            _ => unreachable!(),
         }
         writeln!(asm, "    .size {n},.-{n}").unwrap();
     }
@@ -179,6 +214,58 @@ pub fn write_sources(
         writeln!(c, "    case {old}: return {new};").unwrap();
     }
     c.push_str("    default: return status;\n    }\n}\n");
+
+    if spec.key == "cudart" {
+        c.push_str(
+            r#"
+// Translate CUDA 12 cudaDeviceProp (1032 B) layout into CUDA 13 cudaDeviceProp (1008 B).
+static int vf_cudart13_get_device_properties(void *prop13, int device) {
+    static int (*real_fn)(void *, int);
+    int (*fn)(void *, int) = __atomic_load_n(&real_fn, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (int (*)(void *, int))dlsym(library(), "cudaGetDeviceProperties_v2");
+        if (!fn) fn = (int (*)(void *, int))dlsym(library(), "cudaGetDeviceProperties");
+        if (!fn) {
+            fprintf(stderr, "[volta-forever] %s: cudaGetDeviceProperties missing\n", VF_LIB);
+            abort();
+        }
+        __atomic_store_n(&real_fn, fn, __ATOMIC_RELEASE);
+    }
+    unsigned char prop12[2048];
+    memset(prop12, 0, sizeof(prop12));
+    int rc = fn(prop12, device);
+    if (rc == 0 && prop13) {
+        static const struct { unsigned short dst, src, len; } map12to13[] = {
+            {   0,   0, 284 },
+            { 288, 288,  60 },
+            { 352, 352,  32 },
+            { 384, 388,   4 },
+            { 388, 396,   8 },
+            { 396, 408,   8 },
+            { 404, 420, 188 },
+            { 592, 612,  28 },
+            { 624, 640,  28 },
+            { 652, 672,  20 },
+            { 672, 696,  24 },
+            { 704, 728,  52 },
+        };
+        memset(prop13, 0, 1008);
+        for (size_t i = 0; i < sizeof(map12to13) / sizeof(map12to13[0]); ++i) {
+            memcpy((unsigned char *)prop13 + map12to13[i].dst,
+                   prop12 + map12to13[i].src, map12to13[i].len);
+        }
+    }
+    return vf_fwd_xlat(rc);
+}
+EXPORT int cudaGetDeviceProperties(void *prop13, int device) {
+    return vf_cudart13_get_device_properties(prop13, device);
+}
+EXPORT int cudaGetDeviceProperties_v2(void *prop13, int device) {
+    return vf_cudart13_get_device_properties(prop13, device);
+}
+"#,
+        );
+    }
 
     c.push_str("\n// Functions the 12.9 library does not serve.\n");
     for e in entries {
@@ -323,5 +410,49 @@ mod tests {
     #[test]
     fn c_strings_are_escaped() {
         assert_eq!(c_string("a\"b\\c"), "\"a\\\"b\\\\c\"");
+    }
+
+    #[test]
+    fn write_sources_emits_arch_trampolines_and_cudart_prop_adapter() {
+        let spec = LIBS.iter().find(|l| l.key == "cudart").unwrap();
+        let entries = [
+            entry("cudaGetDeviceCount", Some("libcudart.so.13")),
+            entry("cudaGetDeviceProperties", Some("libcudart.so.13")),
+            entry("cudaGetDeviceProperties_v2", Some("libcudart.so.13")),
+            Entry {
+                name: "cudaDeviceSynchronize".into(),
+                version: Some("libcudart.so.13".into()),
+                action: Action::ForwardStatus {
+                    target: "cudaDeviceSynchronize".into(),
+                    words: 2,
+                },
+                adapted: None,
+                note: None,
+            },
+        ];
+        let dir = std::env::temp_dir().join(format!("vf-fwdgen-emit-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let slots = write_sources(spec, &entries, "libcudart.so.12", &vec![(1, 2)], &dir).unwrap();
+        assert_eq!(slots, 2);
+
+        let asm = std::fs::read_to_string(dir.join("fwd.S")).unwrap();
+        let c = std::fs::read_to_string(dir.join("fwd.c")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        if cfg!(target_arch = "aarch64") {
+            assert!(asm.contains("bti c"));
+            assert!(asm.contains("b vf_fwd_slow"));
+            assert!(asm.contains("mov x17, #2\n    b vf_fwd_status_entry"));
+        } else {
+            assert!(asm.contains("endbr64"));
+            assert!(asm.contains("jmp vf_fwd_slow"));
+            assert!(asm.contains("mov $2,%r10d\n    jmp vf_fwd_status_entry"));
+        }
+        assert!(!asm.contains("\ncudaGetDeviceProperties:"));
+        assert!(!asm.contains("\ncudaGetDeviceProperties_v2:"));
+        assert!(c.contains("vf_cudart13_get_device_properties"));
+        assert!(c.contains("EXPORT int cudaGetDeviceProperties(void *prop13, int device)"));
+        assert!(c.contains("EXPORT int cudaGetDeviceProperties_v2(void *prop13, int device)"));
+        assert!(c.contains("case 1: return 2;"));
     }
 }

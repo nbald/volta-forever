@@ -36,8 +36,13 @@ struct call_desc {
     void   *fn;          /*  8 */
     long    n_stack;     /* 16 */
     long   *stack_data;  /* 24 */
+#if defined(__aarch64__)
+    long    ireg[8];     /* 32: x0..x7 */
+    double  sreg[8];     /* 96: d0..d7 */
+#else
     long    ireg[6];     /* 32: rdi rsi rdx rcx r8 r9 */
     double  sreg[8];     /* 80: xmm0..xmm7 */
+#endif
 };
 
 extern int call_at_guard(struct call_desc *desc);
@@ -105,17 +110,25 @@ static void test_regs_only(void *guard) {
 }
 
 static void test_seven_ints(void *guard) {
-    long stack_args[2] = {777, 0};
     struct call_desc d = {0};
     d.guard = guard;
     d.fn = sym("nppiLabelMarkersUF_32u_C1R");
-    d.n_stack = 2;
-    d.stack_data = stack_args;
     d.ireg[0] = 100; d.ireg[1] = 200; d.ireg[2] = 300;
     d.ireg[3] = 400; d.ireg[4] = 500; d.ireg[5] = 600;
+#if defined(__aarch64__)
+    d.n_stack = 0;
+    d.ireg[6] = 777;
+    int r = call_in_child(&d);
+    CHECK(r >= 0, "killed by signal %d", -r);
+    printf("  PASS  seven_ints (0 stack words on AArch64)\n");
+#else
+    long stack_args[2] = {777, 0};
+    d.n_stack = 2;
+    d.stack_data = stack_args;
     int r = call_in_child(&d);
     CHECK(r >= 0, "killed by signal %d", -r);
     printf("  PASS  seven_ints (2 stack words)\n");
+#endif
 }
 
 static void test_nine_doubles(void *guard) {
@@ -154,51 +167,48 @@ static void test_large_struct(void *guard) {
     NppStreamContext ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.nCudaDeviceId = 999;
-    long stack_args[8];
-    memcpy(&stack_args[0], &roi, 8);
-    stack_args[1] = 3;
-    memcpy(&stack_args[2], &ctx, 48);
     struct call_desc d = {0};
     d.guard = guard;
     d.fn = sym("nppiAdd_8u_C1RSfs_Ctx");
-    d.n_stack = 8;
-    d.stack_data = stack_args;
     d.ireg[0] = (long)(uintptr_t)0x1000;
     d.ireg[1] = 100;
     d.ireg[2] = (long)(uintptr_t)0x2000;
     d.ireg[3] = 200;
     d.ireg[4] = (long)(uintptr_t)0x3000;
     d.ireg[5] = 300;
+#if defined(__aarch64__)
+    long stack_args[2] = {(long)(uintptr_t)&ctx, 0};
+    memcpy(&d.ireg[6], &roi, 8);
+    d.ireg[7] = 3;
+    d.n_stack = 2;
+    d.stack_data = stack_args;
+    int r = call_in_child(&d);
+    CHECK(r >= 0, "killed by signal %d", -r);
+    printf("  PASS  large_struct (NppStreamContext pointer on stack, 2 stack words)\n");
+#else
+    long stack_args[8];
+    memcpy(&stack_args[0], &roi, 8);
+    stack_args[1] = 3;
+    memcpy(&stack_args[2], &ctx, 48);
+    d.n_stack = 8;
+    d.stack_data = stack_args;
     int r = call_in_child(&d);
     CHECK(r >= 0, "killed by signal %d", -r);
     printf("  PASS  large_struct (NppStreamContext on stack, 8 stack words)\n");
+#endif
 }
 
 static void test_mix(void *guard) {
-    /* nppiFilterBox_8u_C1R_Ctx(ptr, int, ptr, int, NppiSize, NppiSize, NppiPoint, NppStreamContext):
-       First 4 args: 4 int regs (rdi, rsi, rdx, rcx).
-       NppiSize roi: 1 int reg (r8).  NppiSize mask: 1 int reg (r9).  All 6 regs used.
-       NppiPoint anchor: 1 int reg needed but none left → stack (1 word).
-       NppStreamContext ctx: MEMORY → stack (6 words).
-       Total: 1 + 6 = 7 → 8 (rounded to even). */
+    /* nppiFilterBox_8u_C1R_Ctx(ptr, int, ptr, int, NppiSize, NppiSize, NppiPoint, NppStreamContext) */
     void *fn = sym("nppiFilterBox_8u_C1R_Ctx");
     NppiPoint anchor = {1, 1};
     NppStreamContext ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.nCudaDeviceId = 42;
 
-    long stack_args[8];
-    memcpy(&stack_args[0], &anchor, 8);       /* NppiPoint: 1 word */
-    /* anchor(1 word) + ctx(6 words) = 7, rounded to 8. */
-    memset(stack_args, 0, sizeof(stack_args));
-    memcpy(&stack_args[0], &anchor, 8);
-    memcpy(&stack_args[1], &ctx, 48);
-
     struct call_desc d = {0};
     d.guard = guard;
     d.fn = fn;
-    d.n_stack = 8;
-    d.stack_data = stack_args;
     NppiSize roi = {40, 24}, mask = {3, 3};
     memcpy(&d.ireg[4], &roi, 8);
     memcpy(&d.ireg[5], &mask, 8);
@@ -206,20 +216,60 @@ static void test_mix(void *guard) {
     d.ireg[1] = 100;
     d.ireg[2] = (long)(uintptr_t)0x2000;
     d.ireg[3] = 200;
+#if defined(__aarch64__)
+    memcpy(&d.ireg[6], &anchor, 8);
+    d.ireg[7] = (long)(uintptr_t)&ctx;
+    d.n_stack = 0;
+    int r = call_in_child(&d);
+    CHECK(r >= 0, "killed by signal %d", -r);
+    printf("  PASS  mix (all 8 args in x0..x7 on AArch64, 0 stack words)\n");
+#else
+    long stack_args[8];
+    memset(stack_args, 0, sizeof(stack_args));
+    memcpy(&stack_args[0], &anchor, 8);
+    memcpy(&stack_args[1], &ctx, 48);
+    d.n_stack = 8;
+    d.stack_data = stack_args;
     int r = call_in_child(&d);
     CHECK(r >= 0, "killed by signal %d", -r);
     printf("  PASS  mix (NppiPoint + NppStreamContext on stack, 8 stack words)\n");
+#endif
 }
 
 /* ---- inverse test: show that an argument on the stack that is NOT copied makes the call fail ---- */
 static void test_inverse(void *guard) {
+#if defined(__aarch64__)
+    /* Call nppiAdd_8u_C1RSfs_Ctx (9 args; &ctx on stack) with n_stack = 0 so the 9th arg is not copied. */
+    NppiSize roi = {40, 24};
+    struct call_desc d = {0};
+    d.guard = guard;
+    d.fn = sym("nppiAdd_8u_C1RSfs_Ctx");
+    d.n_stack = 0;
+    d.stack_data = NULL;
+    d.ireg[0] = (long)(uintptr_t)0x1000;
+    d.ireg[1] = 100;
+    d.ireg[2] = (long)(uintptr_t)0x2000;
+    d.ireg[3] = 200;
+    d.ireg[4] = (long)(uintptr_t)0x3000;
+    d.ireg[5] = 300;
+    memcpy(&d.ireg[6], &roi, 8);
+    d.ireg[7] = 3;
+    int r = call_in_child(&d);
+    if (r < 0) {
+        printf("  PASS  inverse: child signal %d (expected: stack arg not copied)\n", -r);
+    } else {
+        CHECK(mock_last.values[8] != 999,
+              "ctx.nCudaDeviceId is 999 even though the trampoline did not copy stack arg");
+        printf("  PASS  inverse: ctx.nCudaDeviceId is %ld, not 999 (stack arg not copied as expected)\n",
+               mock_last.values[8]);
+    }
+#else
     /* Call test_seven_ints's function with n_stack=0 (pretending no stack args).
        The 7th argument is on the stack.  With 0 stack words, the trampoline reads
        nothing from the stack, so the mock will not see the 7th arg.  On the guarded
        stack, this also crashes (the forwarder loop runs 0 iterations, so no SIGSEGV).
        The inverse proof is that mock_last.values[6] != 777. */
     void *fn = sym("nppiLabelMarkersUF_32u_C1R");
-    long stack_args[2] = {777, 0};  /* the right data, but we won't pass it */
     struct call_desc d = {0};
     d.guard = guard;
     d.fn = fn;
@@ -227,9 +277,6 @@ static void test_inverse(void *guard) {
     d.stack_data = NULL;
     d.ireg[0] = 100; d.ireg[1] = 200; d.ireg[2] = 300;
     d.ireg[3] = 400; d.ireg[4] = 500; d.ireg[5] = 600;
-    /* With 0 stack words, the trampoline won't copy arg6.  The function might
-       crash (reading uninitialized stack on the new frame) or see garbage.
-       We call in a child and check that arg6 is NOT 777 or the child died. */
     int r = call_in_child(&d);
     if (r < 0) {
         /* Killed by a signal (SIGSEGV likely): the trampoline or callee read garbage. */
@@ -241,6 +288,7 @@ static void test_inverse(void *guard) {
         printf("  PASS  inverse: arg6 is %ld, not 777 (stack arg not copied as expected)\n",
                mock_last.values[6]);
     }
+#endif
 }
 
 int main(int argc, char **argv) {

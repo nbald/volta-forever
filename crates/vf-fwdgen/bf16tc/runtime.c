@@ -631,9 +631,13 @@ static void init(void)
     const size_t lt = cb.LtGetVersion();
     cfg.measured_build = cb.GetProperty(MAJOR_VERSION, &major) == CUBLAS_STATUS_SUCCESS &&
                          cb.GetProperty(MINOR_VERSION, &minor) == CUBLAS_STATUS_SUCCESS &&
-                         cb.GetProperty(PATCH_LEVEL, &patch) == CUBLAS_STATUS_SUCCESS && major == VF_SEQ_CUBLAS_MAJOR &&
-                         minor == VF_SEQ_CUBLAS_MINOR && patch == VF_SEQ_CUBLAS_PATCH &&
-                         lt == VF_SEQ_CUBLASLT_VERSION;
+                         cb.GetProperty(PATCH_LEVEL, &patch) == CUBLAS_STATUS_SUCCESS &&
+                         ((major == VF_SEQ_CUBLAS_MAJOR && minor == VF_SEQ_CUBLAS_MINOR &&
+                           patch == VF_SEQ_CUBLAS_PATCH && lt == VF_SEQ_CUBLASLT_VERSION)
+#if defined(__aarch64__)
+                          || (major == 12 && minor == 6 && patch == 1 && lt == 120601)
+#endif
+                         );
     if (CONTROL("any-build")) cfg.measured_build = 1;
     if (cfg.skinny && !cfg.measured_build)
         say("cuBLAS %d.%d.%d (cuBLASLt %zu) is not the 12.9.2 that the skinny path was measured against: it serves "
@@ -722,7 +726,7 @@ static void setup_kernels(Ctx *x)
         cu.DeviceGetAttribute(&max_smem, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, d) != CUDA_SUCCESS)
         goto fail;
     x->ordinal = (int)d;
-    if (major != 7 || minor != 0) {
+    if (major != 7 || (minor != 0 && minor != 2)) {
         SAY(2, "device %d has compute capability %d.%d: its calls are forwarded", x->ordinal, major, minor);
         goto fail;
     }
