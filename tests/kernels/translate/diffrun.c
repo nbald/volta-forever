@@ -991,6 +991,26 @@ int main(int argc, char** argv) {
         cuMemFree_v2(dw);
     }
 
+    // k_lea.cu: sm_75 LEA.HI.SX32 with a uniform source (lea_hi_noimm_sx32__RUR_RUR); each result
+    // also against what the CPU computes.
+    {
+        static uint32_t want[N];
+        int a = -12345, b = 6789, rounds = 9, n = N;
+        for (int i = 0; i < N; i++) {
+            int32_t v = ha[i];
+            uint32_t acc = 0;
+            for (int r = 0; r < rounds; r++) {
+                int32_t plus = a * r + b, minus = b * r + a;
+                acc = acc * 31u + (((uint32_t)(v >> 4) + (uint32_t)plus) ^ ((uint32_t)(v >> 31) + (uint32_t)minus) ^
+                                   ((uint32_t)(v >> 1) - (uint32_t)plus));
+                v = (int32_t)((uint32_t)v * 1664525u + 1013904223u);
+            }
+            want[i] = acc;
+        }
+        CK(cuMemcpyHtoD_v2(da, ha, N * 4));
+        test_output_as("k_lea_hi_sx32", rm, tm, N * 4, want, (void*[]){&da, &a, &b, &rounds, &n}, 5);
+    }
+
     // k_uflo.cu: uniform find-leading-one (`UFLO` -> `FLO`); each result also against what the
     // CPU computes. k_uflo_imm is given x = 0xf0001234, the immediate that make_uflo_imm.py puts
     // into its UFLOs in k_uflo.imm.sm75.cubin.

@@ -1016,10 +1016,11 @@ layer, and each kernel must give what the sm_70 build gives on the same inputs. 
 is compared with itself first: a kernel whose result depends on the order of its threads would
 fail there, and would prove nothing.
 
-Fourteen source files, 74 kernels: all the same as their native builds. They cover uniform
+Fifteen source files, 75 kernels: all the same as their native builds. They cover uniform
 registers and predicates, calls, loops, minima and maxima, jump tables, memory instructions,
 conversions, instructions on uniform registers under a guard, `UIMAD` with an immediate and
-`UIMAD.WIDE` (`k_uimad.cu`, since pull request #15), `UFLO` (`k_uflo.cu`), and loads with a
+`UIMAD.WIDE` (`k_uimad.cu`, since pull request #15), `UFLO` (`k_uflo.cu`), `LEA.HI.SX32` with a
+uniform source (`k_lea.cu`, also against what the CPU computes), and loads with a
 cache hint (`k_hints.cu`, also against what the CPU computes), one kind of rewriting each.
 (`k_fence.cu`, a comparison of doubles read by a branch behind a fence, is there for the
 validator and its controls, section 8; the suite does not run it.)

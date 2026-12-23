@@ -1,5 +1,23 @@
 # Changes
 
+## Unreleased
+
+### Fixed
+
+- `LEA.HI.SX32` with a uniform source (`lea_hi_noimm_sx32__RUR_RUR`: the high word of a sign-extended,
+  shifted 32-bit number, plus a value that is the same for the warp) had no rule, so every kernel that
+  holds one was refused (issue #40: `poly_down_lds_kernel` of PolyStrata, without which its Qwen4 engine
+  ends at the first token). It maps to `LEA.HI.SX32` on ordinary registers, as `LEA.HI` with a uniform
+  source does already. In the 30 sm_75 cubins of `strata-poly` v0.2.20-poly.13, 95 functions that were
+  refused are translated, and no function translated before is translated otherwise. That engine then
+  answers a prompt with Qwen4-35B-A3B on a V100, with `--no-graphs --no-draft`, or with its graphs and
+  `VF_BORROW=9`: at the default setting its graph is still refused by the driver (error 701).
+
+### Tests
+
+- `tests/kernels/translate/k_lea.cu` (`translated-k_lea` of `tests/gpu/run.sh`), compared with the native
+  sm_70 build and with what the CPU computes, and a unit test of five words in `crates/vf-sass/src/rule.rs`.
+
 ## 0.1.7 (2026-12-01)
 
 ### Fixed

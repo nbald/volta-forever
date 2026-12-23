@@ -173,6 +173,10 @@ each as nvdisasm reads it on both sides, are the unit test
 through the whole translator and runs on a V100, and a `UIMAD.X` and a
 `UIMAD.WIDE.X` put into test kernels go through the whole translator
 (`crates/vf-sass/src/translate/tests.rs`).
+`LEA.HI.SX32` with a uniform source (`LEA.HI.SX32 R7, R2, UR11, 0x1f`, issue #40) maps to
+`LEA.HI.SX32` with an ordinary register in its place. Five words of it, each as nvdisasm reads
+it on both sides, are the unit test `remap_signed_high_address_with_a_uniform_source` in
+`crates/vf-sass/src/rule.rs`, and `tests/kernels/translate/k_lea.cu` runs on a V100.
 Uniform find-leading-one instructions (`uflo__URURUR_URURUR` and `uflo__URuIUR_URuIR`,
 with register or 32-bit uniform immediate source) map to Volta `FLO` (`flo__RRR_RRR` and
 `flo__RuIR_RIR`, verified against nvdisasm in `crates/vf-sass/src/rule.rs`). Compilers fold
