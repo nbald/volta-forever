@@ -726,6 +726,7 @@ fn free_at_skips_given() {
         homes: HashMap::new(),
         spans: HashMap::new(),
         used: HashSet::new(),
+        save_registers: HashMap::new(),
         everything: false,
         slots: HashMap::new(),
         predicate_slots: HashMap::new(),
@@ -770,6 +771,7 @@ fn free_at_returns_none_when_full() {
         homes: HashMap::new(),
         spans: HashMap::new(),
         used: HashSet::new(),
+        save_registers: HashMap::new(),
         everything: false,
         slots: HashMap::new(),
         predicate_slots: HashMap::new(),
@@ -2673,4 +2675,72 @@ fn the_immediate_form_of_uflo_is_translated_in_a_whole_kernel() {
             assert_ne!((next >> WAIT) & (1 << ARRIVES), 0, "VF_BORROW={borrow} +{origin:#x}");
         }
     }
+}
+
+/// IMNMX writes R2 with all seven predicates live. The following guarded moves
+/// either leave R3 free at the minimum or keep every register through R2 busy.
+fn minimum_save(last: u32) -> (u32, u32, u32) {
+    let mut elf =
+        crate::elf::Elf::parse(include_bytes!("../../../../tests/kernels/k_fit_test.135.sm75.cubin")).unwrap();
+    let section = elf.section(".text.k_fit_regs").unwrap();
+    let code = &mut elf.sections[section].data;
+    let mov = assemble::assemble_int("mov__RCR_RC", &[("Rd", last)]).unwrap();
+    let minimum = 0x000fc80007800200_00000002ff027217u128; // IMNMX R2, RZ, R2, !PT
+    let words = std::iter::once(minimum)
+        .chain((0..7u128).map(|p| (mov & !0x7000) | (p << 12)))
+        .chain(std::iter::repeat(NOP));
+    for (bytes, word) in code.as_chunks_mut::<16>().0.iter_mut().zip(words) {
+        bytes.copy_from_slice(&word.to_le_bytes());
+    }
+    let opts = Options {
+        borrow: 3,
+        ..Options::default()
+    };
+    let out = translate_with_options(&elf.write(), true, &opts).unwrap();
+    let result = crate::elf::Elf::parse(&out.bytes).unwrap();
+    let text = &result.sections[section];
+    let (_, at, _, _) = out
+        .map
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|(name, _, _, what)| name == "k_fit_regs" && what == "save")
+        .unwrap();
+    let word = u128::from_le_bytes(text.data[*at as usize..][..16].try_into().unwrap());
+    (
+        text.info >> 24,
+        ((word >> 16) & 255) as u32,
+        ((word >> WAIT) & 63) as u32,
+    )
+}
+
+#[test]
+fn minimum_save_borrows_and_waits() {
+    assert_eq!(minimum_save(3), (6, 3, 63));
+}
+
+#[test]
+fn minimum_save_above_the_program_when_nothing_is_free() {
+    assert_eq!(minimum_save(2).1, 3);
+}
+
+/// R2 is written only in the middle of the first run. The saves overlap
+/// there, so neither register can be taken, even to make room.
+#[test]
+fn predicate_saves_reserve_the_whole_run() {
+    let fd = make_borrow_func(
+        &[(&[], &[]), (&[], &[(LETTER_R, 2)]), (&[], &[]), (&[], &[(LETTER_R, 4)])],
+        7,
+        &[],
+        &[],
+        false,
+    );
+    let mut b = Borrowed::new(&fd, true, None).unwrap();
+    b.borrow_saves(&[(0, 2, 0), (1, 1, 1), (3, 3, 0)]).unwrap();
+    assert_eq!(b.save_registers[&(0, 0)], 3);
+    assert_eq!(b.save_registers[&(2, 0)], 3);
+    assert_eq!(b.save_registers[&(1, 1)], 4);
+    assert_eq!(b.free_at(1, 1, &regset_empty()), None);
+    assert_eq!(b.victims_at(1, 1, &regset_empty()), None);
+    assert_eq!(b.save_registers[&(3, 0)], 2);
 }

@@ -72,6 +72,7 @@ static CUresult get_function(CUfunction* f, CUmodule m, const char* name) {
 #define N (1 << 14)   // 16k elements
 #define BLOCK 256
 #define GRID (N / BLOCK)
+static unsigned block = BLOCK;   // threads a block in test_same_output
 
 // Global heap-allocated comparison buffers (avoid stack overflow)
 static int32_t *g_oref, *g_otest;
@@ -566,7 +567,7 @@ static void test_same_output(const char* kname, CUmodule rm, CUmodule tm, size_t
         void* args[16] = {&out[which]};
         for (int i = 0; i < count; i++) args[1 + i] = rest[i];
         cuMemsetD8_v2(out[which], 0, bytes);
-        CUresult r = cuLaunchKernel(which ? tf : rf, GRID,1,1, BLOCK,1,1, 0, NULL, args, NULL);
+        CUresult r = cuLaunchKernel(which ? tf : rf, N / block,1,1, block,1,1, 0, NULL, args, NULL);
         if (!r) r = cuCtxSynchronize();
         if (r) { printf("  %-30s FAIL (%s: error %d %s)\n", kname, which ? "translated" : "reference", r, ename(r)); total_fail++; return; }
         cuMemcpyDtoH_v2(host[which], out[which], bytes);
@@ -590,7 +591,7 @@ static void test_same_output(const char* kname, CUmodule rm, CUmodule tm, size_t
             struct timespec t0, t1;
             cuCtxSynchronize();
             clock_gettime(CLOCK_MONOTONIC, &t0);
-            for (int l = 0; l < launches; l++) cuLaunchKernel(which ? tf : rf, GRID,1,1, BLOCK,1,1, 0, NULL, args, NULL);
+            for (int l = 0; l < launches; l++) cuLaunchKernel(which ? tf : rf, N / block,1,1, block,1,1, 0, NULL, args, NULL);
             cuCtxSynchronize();
             clock_gettime(CLOCK_MONOTONIC, &t1);
             ms[which] = ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / launches;
@@ -624,6 +625,30 @@ static void uflo_want(uint32_t* want, const int32_t* table, int at, int last) {
     uint32_t sum = 0;
     for (int i = 0; i <= last; i++) sum += (uint32_t)table[at + i];
     for (int i = 0; i < N; i++) want[i] = sum + (uint32_t)table[i & 255];
+}
+
+// What k_save.cu writes.
+static void save_want(int32_t* want, const int32_t* x, int n, int rounds) {
+    for (int i = 0; i < n; i++) {
+        uint32_t v[30];
+        for (int k = 0; k < 30; k++) v[k] = (uint32_t)x[(i + k) % n];
+        for (int r = 0; r < rounds; r++) {
+            int p[7];
+            uint32_t s = 0;
+            for (int k = 0; k < 7; k++) {
+                p[k] = (int32_t)v[k] > (int32_t)v[k + 7];
+                s += p[k] ? v[14 + k] : v[21 + k];
+            }
+            int32_t a = (int32_t)s, b = (int32_t)(v[28] + (uint32_t)r);
+            uint32_t lo = (uint32_t)(a < b ? a : b);
+            for (int k = 0; k < 7; k++) v[k] = p[k] ? v[k] + lo : v[k] ^ (lo + (uint32_t)(k + 1));
+            /* in order: v[29] reads the new v[0], v[k] the old v[k + 1] */
+            for (int k = 7; k < 30; k++) v[k] += v[(k + 1) % 30] ^ lo;
+        }
+        uint32_t acc = 0;
+        for (int k = 0; k < 30; k++) acc = acc * 31u + v[k];
+        want[i] = (int32_t)acc;
+    }
 }
 
 int main(int argc, char** argv) {
@@ -849,10 +874,10 @@ int main(int argc, char** argv) {
             CK(cuMemsetD8_v2(dtest, 0, N * 4));
             int n = N, threshold = GRID / 2;
             void* args[] = {&dref, &da, &n, &threshold};
-            CK(cuLaunchKernel(rf, GRID,1,1, BLOCK,1,1, 0, NULL, args, NULL));
+            CK(cuLaunchKernel(rf, N / block,1,1, block,1,1, 0, NULL, args, NULL));
             CK(cuCtxSynchronize());
             void* argst[] = {&dtest, &da, &n, &threshold};
-            CK(cuLaunchKernel(tf, GRID,1,1, BLOCK,1,1, 0, NULL, argst, NULL));
+            CK(cuLaunchKernel(tf, N / block,1,1, block,1,1, 0, NULL, argst, NULL));
             CK(cuCtxSynchronize());
             CK(cuMemcpyDtoH_v2(g_oref, dref, N * 4));
             CK(cuMemcpyDtoH_v2(g_otest, dtest, N * 4));
@@ -989,6 +1014,38 @@ int main(int argc, char** argv) {
         test_same_output("k_uimad_stride", rm, tm, N * 4, (void*[]){&da, &a, &b, &stride, &n}, 5);
         test_same_output("k_uimad_wide_hi", rm, tm, N * 4, (void*[]){&dw, &da, &a, &b, &d, &e, &rounds, &n}, 8);
         cuMemFree_v2(dw);
+    }
+
+    // k_lea.cu: sm_75 LEA.HI.SX32 with a uniform source (lea_hi_noimm_sx32__RUR_RUR); each result
+    // also against what the CPU computes.
+    {
+        static uint32_t want[N];
+        int a = -12345, b = 6789, rounds = 9, n = N;
+        for (int i = 0; i < N; i++) {
+            int32_t v = ha[i];
+            uint32_t acc = 0;
+            for (int r = 0; r < rounds; r++) {
+                int32_t plus = a * r + b, minus = b * r + a;
+                acc = acc * 31u + (((uint32_t)(v >> 4) + (uint32_t)plus) ^ ((uint32_t)(v >> 31) + (uint32_t)minus) ^
+                                   ((uint32_t)(v >> 1) - (uint32_t)plus));
+                v = (int32_t)((uint32_t)v * 1664525u + 1013904223u);
+            }
+            want[i] = acc;
+        }
+        CK(cuMemcpyHtoD_v2(da, ha, N * 4));
+        test_output_as("k_lea_hi_sx32", rm, tm, N * 4, want, (void*[]){&da, &a, &b, &rounds, &n}, 5);
+    }
+
+    // k_save.cu: a predicate saved around a minimum, in blocks of 1,024 threads; also against what
+    // the CPU computes.
+    {
+        static int32_t want[N];
+        int n = N, rounds = 9;
+        save_want(want, ha, n, rounds);
+        CK(cuMemcpyHtoD_v2(da, ha, N * 4));
+        block = 1024;
+        test_output_as("k_minmax_pressure", rm, tm, N * 4, want, (void*[]){&da, &n, &rounds}, 3);
+        block = BLOCK;
     }
 
     // k_uflo.cu: uniform find-leading-one (`UFLO` -> `FLO`); each result also against what the

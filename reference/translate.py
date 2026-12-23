@@ -356,6 +356,7 @@ class Borrowed:
             if flow.kind[i] == 'call' and flow.called.get(i) is not None:
                 work.append((flow.named[i], at))
         self.room, self.from_r1, self.spill = False, False, 0
+        self.save_registers = {}  # (instruction at either end of a save, slot) -> register
         # The uniform registers, those of the longest lives first: each in the lowest register
         # that is free wherever it is alive, read or written, and that no other one has there.
         self.taken, self.homes, self.used = [0] * n, {}, set()
@@ -426,6 +427,14 @@ class Borrowed:
                 self.used.add(r)
                 return r
         return None
+
+    def borrow_saves(self, runs):
+        """Reserve the whole run. On failure retry the function with dedicated registers."""
+        for first, last, k in runs:
+            r = self.kept(range(first, last + 1))
+            if r is None or r > self.highest:
+                raise Refused('no free program register for a predicate save')
+            self.save_registers[first, k] = self.save_registers[last, k] = r
 
     def assign_slots(self, uniform, pairs):
         """A word of the frame for each uniform register that has no home (the two of a pair
@@ -782,6 +791,7 @@ class Function:
                         raise Refused('no predicate to compute a minimum into at 0x%x' % (16 * i))
                     self.scratch_at[i] = (p, slot(i, i))
                 delay(i, p)
+        self.save_runs = runs
         self.save_slots = 1 + max((k for a, b, k in runs), default=-1)
 
     def translate(self, place, pool, save, lane, kept, gathered, scratch, free, rows_at=None, kept_rows=None, comp_at=None, hold_at=None):
@@ -994,6 +1004,10 @@ class Function:
             # at level 3 the register that holds a uniform predicate, where it is written.)
             at_instr = {r for r in range(2, 255) if self.given >> r & 1}
             if self.borrow is not None:
+                if self.borrow.save_registers:
+                    at_instr.update(self.borrow.save_registers[i, k] for k, p in self.saves.get(i, ()))
+                    if i in self.scratch_at and self.scratch_at[i][1] is not None:
+                        at_instr.add(self.borrow.save_registers[i, self.scratch_at[i][1]])
                 at_instr.update(self.hold_at[q] for q, p, reads, writes in self.held.get(i, ()) if writes and self.hold_at.get(q, 255) <= self.borrow.top)
             if self.borrow is not None and (i in self.pool_taken or at_instr or any(l == 'U' and u in self.borrow.homes for l, u in d.writes)):
                 # It writes into a register of the program that holds nothing: what the program
@@ -1034,6 +1048,11 @@ class Function:
                 d70 = mc.decode(70, item.word)
                 if d70 is None:
                     continue
+                # Let R2P finish before the program can overwrite its source.
+                if item.what == 'restore' and self.borrow.save_registers:
+                    delay = mc.longest('P', d70)
+                    if stall_of(item.word) < delay:
+                        item.word = with_stall(item.word, delay)
                 board = (item.word >> WRITE_BARRIER) & 7
                 written = {r for l, r in d70.writes if l == 'R'}
                 if written & used and unannounced(d70) and not item.covered:
@@ -1147,19 +1166,22 @@ class Function:
                 if out != self.live_out[i] or into != self.live_in[i]:
                     self.live_out[i], self.live_in[i], changed = out, into, True
 
+    def save_register(self, i, k):
+        if self.save_at is not None:
+            return self.save_at + k
+        if self.borrow is not None and (i, k) in self.borrow.save_registers:
+            return self.borrow.save_registers[i, k]
+        raise Refused('a predicate to save in a function that was not given a register for it')
+
     def saved(self, k, p, i):
         """The item that saves predicate `p` in the `k`th register kept for that."""
-        if self.save_at is None:
-            raise Refused('a predicate to save in a function that was not given a register for it')
-        item = Item(self.mc.assemble('p2r__RsIR_RIR', Rd=self.save_at + k, Ra=255, Sb=1 << p), i, 'save')
+        item = Item(self.mc.assemble('p2r__RsIR_RIR', Rd=self.save_register(i, k), Ra=255, Sb=1 << p), i, 'save')
         item.more_reads = [('P', p, 'data')]
         return item
 
     def given_back(self, k, p, i):
         """The item that gives predicate `p` back from the `k`th register kept for that."""
-        if self.save_at is None:
-            raise Refused('a predicate to save in a function that was not given a register for it')
-        item = Item(self.mc.assemble('r2p__RIR', Ra=self.save_at + k, Sb=1 << p), i, 'restore')
+        item = Item(self.mc.assemble('r2p__RIR', Ra=self.save_register(i, k), Sb=1 << p), i, 'restore')
         item.more_writes = [('P', p)]
         return item
 
@@ -2973,6 +2995,16 @@ def translate(data, mc=None, listing=None, lives=None):
                 f.stand_ins()
             # The registers of the translation start after the last one any of them uses.
             def attempt(pairs, companions=False, borrow=0, top=None):
+                if borrow == 3 and fs[0].save_slots:
+                    try:
+                        return place_function(pairs, companions, borrow, top, True)
+                    except Refused:
+                        # The save may have left too little room for another temporary.
+                        if top is not None:
+                            top = max(0, top - fs[0].save_slots)
+                return place_function(pairs, companions, borrow, top, False)
+
+            def place_function(pairs, companions, borrow, top, borrow_saves):
                 # (`borrow`: 2, the uniform registers that find a home in the function's own
                 # registers have it and the pool is taken there at each instruction; 1, the homes
                 # only, the pool above; 0, everything above, as it was.
@@ -2984,6 +3016,8 @@ def translate(data, mc=None, listing=None, lives=None):
                 if borrow:
                     # (A kernel alone: nothing else shares its registers. `Borrowed`.)
                     # (`VF_BORROW=3`, for tests: no homes, every uniform register in memory.)
+                    if borrow == 3 and top is None and BORROW == 8 and fs[0].has_product:
+                        top = fs[0].highest + 16
                     fs[0].borrow = Borrowed(fs[0], all_in_memory=(borrow == 3 and BORROW in (3, 8)), top=top)
                 if borrow == 3:
                     # Level 3, everything at the instruction: the uniform
@@ -3020,8 +3054,9 @@ def translate(data, mc=None, listing=None, lives=None):
                             b.frame_bytes = (4 * b.slot_count() + 15) & ~15
                         else:
                             raise Refused('no register holds nothing through the lives of uniform predicate UP%d' % q)
-                    # Above the registers that may be taken: those the predicates are saved in, only.
-                    where = placement(b.top + 1, [], set(), False, f.save_slots, False, 0, False, {}, [], {}, [])
+                    if borrow_saves:
+                        b.borrow_saves(f.save_runs)
+                    where = placement(b.top + 1, [], set(), False, 0 if borrow_saves else f.save_slots, False, 0, False, {}, [], {}, [])
                     out = {indices[0]: f.translate(dict(b.homes), None, where[2], None, None, None, None, where[7], {}, {}, {}, held_at)}
                     if os.environ.get('VF_BORROW_SAY'):
                         print('  registers\t%s\t%d\t%d\tlevel 3\tuniform %d\thomed %d\tin memory %d\tframe %d\tsaves %d\theld %d\tproducts %d\tgave up: %s'
@@ -3111,10 +3146,8 @@ def translate(data, mc=None, listing=None, lives=None):
                 # registers for the product's scratch at once gets them above its own (top
                 # extended by 16 for the product, as it would at level 0). Falls back to
                 # the usual chain when level 3 is refused.
-                f = fs[0]
-                extra = 16 if f.has_product else 0
                 try:
-                    done = attempt(False, False, 3, f.highest + extra if extra else None)
+                    done = attempt(False, False, 3)
                 except Refused as why:
                     gave_up.append(str(why))
                     done = usual()
@@ -3144,7 +3177,7 @@ def translate(data, mc=None, listing=None, lives=None):
                     info = e.section('.nv.info.' + f.name)
                     limit = graph_register_budget(f.registers, info.data if info is not None else b'')
                     if done[indices[0]][2] > limit and not relocations.get(indices[0]) and not f.tables:
-                        top = max(0, limit - 3 - f.save_slots)
+                        top = max(0, limit - 3)
                         for bounded in (lambda: attempt(True, True, 1), lambda: attempt(True, True, 2),
                                         lambda: attempt(False, False, 3, top)):
                             try:
@@ -3195,7 +3228,7 @@ def translate(data, mc=None, listing=None, lives=None):
                 f = fs[0]
                 budget = min(max((f.registers + 7) // 8 * 8, 32), 255)
                 ways = [(0, plain), (1, lambda: attempt(True, True, 1)), (2, lambda: attempt(True, True, 2)),
-                        (3, lambda: attempt(False, False, 3, budget - 3 - f.save_slots))]
+                        (3, lambda: attempt(False, False, 3, budget - 3))]
                 best, first_why = None, None
                 for level, way in ways:
                     try:
@@ -3255,7 +3288,7 @@ def translate(data, mc=None, listing=None, lives=None):
                 limit, threads = min(required)
                 fitted = None
                 if BORROW and alone:
-                    top = max(0, limit - 3 - fs[0].save_slots)
+                    top = max(0, limit - 3)
                     for bounded in (lambda: attempt(True, True, 1), lambda: attempt(True, True, 2),
                                     lambda: attempt(False, False, 3, top)):
                         try:

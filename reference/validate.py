@@ -2323,7 +2323,8 @@ def waited_after(code, at, board):
     return False, at
 
 
-def schedule(mc, code, highest, sequences=frozenset(), borrowed=frozenset(), added=frozenset()):
+def schedule(mc, code, highest, sequences=frozenset(), borrowed=frozenset(), added=frozenset(),
+             restores=frozenset()):
     """What does not hold of the schedule of the translated `code` of a function whose original uses
     registers up to `highest`: (offset, what) for each, and how many late readers were looked at.
     `sequences`: the offsets of the instructions that stand for matrix instructions, whose late
@@ -2433,7 +2434,8 @@ def schedule(mc, code, highest, sequences=frozenset(), borrowed=frozenset(), add
         # (RZ is 255, not a register of the translation: a program's own R2P that restores from
         # RZ, or clears predicates, is not one of the translation's restores. cuDNN 9.24's sm_75
         # kernels have such R2Ps; they were counted as the translation's, 1,040 times.)
-        if (d is not None and d.mnemonic == 'R2P' and d.ops.get('Ra', 0) > highest
+        # (`restores`: those from a borrowed register of the program, which its number does not tell.)
+        if (d is not None and d.mnemonic == 'R2P' and (d.ops.get('Ra', 0) > highest or 16 * k in restores)
                 and d.ops.get('Ra', 0) != 255 and 'Sb' in d.ops):
             given, distance = d.ops['Sb'] & 0x7f, 0
             for j in range(k - 1, -1, -1):
@@ -3897,6 +3899,50 @@ def check_r1_frame_offsets(mc, name, old, parts, tb, result_code, frame_slots,
                 (offset_val, expected_offset, depth, frame_bytes, bytes_under_top))
 
 
+def check_borrowed_saves(mc, name, code, by_origin, saves, restores, declared, reg_lives, problems, kinds):
+    """Reconstruct the runs from P2R and R2P. Neither the program nor another
+    temporary can use the register anywhere in the run, including its ends."""
+    live_in, live_out, reads, writes, never = reg_lives[:5]
+    active = {}
+    for i in range(len(live_in)):
+        at = 16 * i
+        if not active and at not in saves and at not in restores:
+            continue
+        parts = by_origin.get(at, ())
+        if at in saves:
+            first = parts[0][0]
+            if (int.from_bytes(code[first:first + 16], 'little') >> WAIT) & 63 != 63:
+                problems.append('%s+0x%x: borrowed predicate save does not wait for all scoreboards' % (name[:40], first))
+            for r, mask in saves[at]:
+                if r in active:
+                    problems.append('%s+0x%x: overlapping predicate saves in R%d' % (name[:40], at, r))
+                active[r] = mask
+                kinds['(borrow) predicate saves'] += 1
+        busy = live_in[i] | live_out[i] | reads[i] | writes[i] | never
+        for r in active:
+            if busy >> r & 1:
+                problems.append('%s+0x%x: borrowed predicate save R%d is not free' % (name[:40], at, r))
+            if r in declared.get(at, ()):
+                problems.append('%s+0x%x: predicate save shares R%d with another temporary' % (name[:40], at, r))
+        for new, what in parts:
+            if what == 'save':
+                continue
+            word = int.from_bytes(code[new:new + 16], 'little')
+            d = mc.decode(70, word)
+            if d is None:
+                problems.append('%s+0x%x: cannot check use of saved register' % (name[:40], new))
+            elif what == 'restore':
+                if any(l == 'R' and r in active for l, r, *_ in d.reads) and machine.stall_of(word) < mc.longest('P', d):
+                    problems.append('%s+0x%x: borrowed predicate restore finishes too late' % (name[:40], new))
+            elif any(l == 'R' and r in active for l, r, *_ in d.reads + d.writes):
+                problems.append('%s+0x%x: uses a register holding a saved predicate' % (name[:40], new))
+        for r, mask in restores.get(at, ()):
+            if active.pop(r, None) != mask:
+                problems.append('%s+0x%x: no matching predicate save in R%d' % (name[:40], at, r))
+    if active:
+        problems.append('%s: borrowed predicate save without a restore' % name[:40])
+
+
 def main():
     original, result = elf.Elf(open(sys.argv[1], 'rb').read()), elf.Elf(open(sys.argv[2], 'rb').read())
     mc = machine.Machine()
@@ -4076,6 +4122,8 @@ def main():
         # The ordinary predicate an instruction has for a uniform one: {(uniform predicate, old
         # offset): ordinary}; the predicates saved before an instruction and given back after it:
         # {old offset: [(register, mask)]}; the instructions whose own comparison has one saved.
+        borrowed_saves = collections.defaultdict(list)  # original offset -> (register number, mask)
+        borrowed_restores = collections.defaultdict(list)
         ups, saves, restores, pred_borrowed, savers = {}, collections.defaultdict(list), collections.defaultdict(list), set(), set()
         # A uniform predicate held in a register: where it is read back into a predicate before
         # an instruction and written down after one, {old offset: [(register, predicate)]}; the
@@ -4439,11 +4487,19 @@ def main():
                 # A predicate saved in a register before the instruction, given back after it.
                 if w in ('save', 'restore'):
                     m = re.match(r'P2R (R\d+), PR, RZ, 0x([0-9a-f]+)$' if w == 'save' else r'R2P PR, (R\d+), 0x([0-9a-f]+)$', tb[new // 16] or '')
-                    if not m or int(m.group(1)[1:]) <= highest:
-                        say(new, old, w, 'not a predicate saved in a new register' if w == 'save' else 'not a predicate given back from a new register')
+                    if not m or int(m.group(1)[1:]) <= min(1, highest):
+                        say(new, old, w, 'not a predicate saved or given back in a register')
                     else:
                         (saves if w == 'save' else restores)[old].append((m.group(1), int(m.group(2), 16)))
-                        savers.add(m.group(1))
+                        rn = int(m.group(1)[1:])
+                        if rn > highest:
+                            savers.add(m.group(1))
+                        else:
+                            borrowed_regs.add(rn)
+                            ends = borrowed_saves if w == 'save' else borrowed_restores
+                            ends[old].append((rn, int(m.group(2), 16)))
+                            if reg_lives is None:
+                                say(new, old, w, 'cannot prove a borrowed save register free')
             # (Saved first, given back last, around what the instruction became. What loads
             # uniform registers from the frame before it and stores them after it stands on
             # either side: under no guard, and with no predicate among its operands (rules B1
@@ -5981,7 +6037,8 @@ def main():
                     problems.append('%s (from 0x%x): U: R%d is declared put away at this instruction, and nothing of its sequence puts it away' % (name[:40], at, r))
         # ---- schedule check (deferred from above: needs borrowed_regs) ----
         wrong, late = schedule(mc, result_code, highest, sequences, borrowed_regs,
-                               {new70 for new70, old75, what in listing if what != 'same'})
+                               {new70 for new70, old75, what in listing if what != 'same'},
+                               {new70 for new70, old75, what in listing if what == 'restore'})
         kinds['(schedule) instructions that read late a register of the translation'] += late
         for at, what in wrong:
             problems.append('%s+0x%x: %s: %s' % (name[:40], at, what, tb[at // 16]))
@@ -6179,6 +6236,9 @@ def main():
                 for r, offsets in rooms_declared:
                     for at in offsets:
                         declared_at.setdefault(at, set()).add(r)
+                if borrowed_saves or borrowed_restores:
+                    check_borrowed_saves(mc, name, result_code, by_origin, borrowed_saves, borrowed_restores,
+                                         declared_at, reg_lives, problems, kinds)
                 for new70, old75, what in listing:
                     if what in ('same',) or what in AROUND or is_room(what):
                         continue
@@ -6224,7 +6284,7 @@ def main():
                     for l, r, *_ in d70.reads:
                         if l == 'R' and r in B and rb != 7:
                             boards_of.setdefault(r, set()).add(rb)
-                borrows_at_old = {}       # {sm_75 offset: set of borrowed registers}
+                borrows_at_old = {at: {r for r, mask in pairs} for at, pairs in borrowed_saves.items()}
                 for u, r, offsets in homes_declared:
                     for at in offsets:
                         d75 = mc.decode(75, int.from_bytes(original_code[at:at+16], 'little')) if at + 16 <= len(original_code) else None

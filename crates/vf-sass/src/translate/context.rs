@@ -547,9 +547,19 @@ impl Ctx<'_> {
         })
         .collect()
     }
+    fn save_register(&self, i: usize, k: u32) -> Result<u32, Refused> {
+        if let Some(base) = self.save_at {
+            return Ok(base + k);
+        }
+        self.borrow
+            .as_ref()
+            .and_then(|b| b.save_registers.get(&(i, k)).copied())
+            .ok_or_else(no_save)
+    }
+
     /// The item that saves predicate `p` in the `k`th register kept for that.
     pub(super) fn saved(&self, k: u32, p: u32, i: usize) -> Result<Item, Refused> {
-        let register = self.save_at.ok_or_else(no_save)? + k;
+        let register = self.save_register(i, k)?;
         let word = assemble::assemble(
             "p2r__RsIR_RIR",
             &[
@@ -565,7 +575,7 @@ impl Ctx<'_> {
     }
     /// The item that gives predicate `p` back from the `k`th register kept for that.
     pub(super) fn given_back(&self, k: u32, p: u32, i: usize) -> Result<Item, Refused> {
-        let register = self.save_at.ok_or_else(no_save)? + k;
+        let register = self.save_register(i, k)?;
         let word = assemble::assemble(
             "r2p__RIR",
             &[
@@ -1202,6 +1212,8 @@ pub(super) struct Predicates {
     pub(super) restores: HashMap<usize, Vec<(u32, u32)>>,
     /// How many registers that needs to save predicates in.
     pub(super) save_slots: u32,
+    /// First instruction, last instruction (inclusive), and slot of each save.
+    pub(super) save_runs: Vec<(usize, usize, u32)>,
     /// The uniform predicates held in a register: for each instruction that names one,
     /// (uniform predicate, ordinary predicate, read back before, written after).
     pub(super) held: HashMap<usize, Vec<(u32, u32, bool, bool)>>,
@@ -1287,6 +1299,7 @@ pub(super) fn stand_ins(fd: &FuncData) -> Result<Predicates, Refused> {
         saves: HashMap::new(),
         restores: HashMap::new(),
         save_slots: 0,
+        save_runs: Vec::new(),
         held: HashMap::new(),
         held_lives: Vec::new(),
         lives: Vec::new(),
@@ -1497,6 +1510,7 @@ pub(super) fn stand_ins(fd: &FuncData) -> Result<Predicates, Refused> {
         }
     }
     out.save_slots = runs.iter().map(|&(_, _, k)| k + 1).max().unwrap_or(0);
+    out.save_runs = runs;
     out.delayed = delayed;
     Ok(out)
 }

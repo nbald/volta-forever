@@ -245,6 +245,8 @@ level 3):
     wrong_slot_load
                 the first load from the frame takes the word after its own
     no_store_l3 nothing is stored to the frame
+    live_save_l3
+                a predicate is saved in a register live at the first instruction of the run
     held_busy_l3
                 the register that holds a uniform predicate between the instructions that name
                 it is one where the program holds something at one of them
@@ -1779,6 +1781,7 @@ def patched(control):
         'no_attr_raise': {},
         'wrong_slot_load': {'from_memory': from_memory_wrong_slot},
         'no_store_l3': {'to_memory': to_memory_none},
+        'live_save_l3': {},
         'held_busy_l3': {},
         'unkept_holder_l3': {},
         'shared_holder_l3': {},
@@ -1856,7 +1859,7 @@ CONTROLS += COMPANION_CONTROLS
 BORROW_CONTROLS = ['alive_pair', 'alive_home', 'no_borrow_wait', 'no_late_borrow', 'late_writer', 'written_pair', 'shared_home', 'overlap_pool', 'short_home', 'pool_in_home_unsaid']
 CONTROLS += BORROW_CONTROLS
 # (Those of level 3: only when VF_BORROW>=2 and a function uses the frame.)
-FRAME_CONTROLS = ['no_lane_l3', 'odd_pair_l3', 'no_r1_lower', 'wrong_r1_lower', 'wrong_slot_load', 'no_store_l3', 'held_busy_l3', 'unkept_holder_l3', 'shared_holder_l3', 'home_unsaid', 'guarded_store_l3', 'no_old_load_l3', 'no_load_wait', 'store_no_read_sb', 'wrong_base_const', 'missing_pool_line', 'room_lane_unsaid', 'no_attr_raise', 'no_borrow_wait_l3', 'no_c3_wait',
+FRAME_CONTROLS = ['live_save_l3', 'no_lane_l3', 'odd_pair_l3', 'no_r1_lower', 'wrong_r1_lower', 'wrong_slot_load', 'no_store_l3', 'held_busy_l3', 'unkept_holder_l3', 'shared_holder_l3', 'home_unsaid', 'guarded_store_l3', 'no_old_load_l3', 'no_load_wait', 'store_no_read_sb', 'wrong_base_const', 'missing_pool_line', 'room_lane_unsaid', 'no_attr_raise', 'no_borrow_wait_l3', 'no_c3_wait',
                   'store_before_l3', 'store_other_l3', 'stray_store_l3', 'standin_home_l3', 'standin_operand_l3', 'standin_shared_l3',
                   'base_after_use_l3', 'up_standin_l3', 'up_wrong_word_l3', 'up_no_store_l3', 'up_unwaited_l3']
 CONTROLS += FRAME_CONTROLS
@@ -2122,6 +2125,17 @@ def run(mc, control, path, out_dir, untouched, validated=True):
             # Clear `taken` so that two URs may share a home.
             self.taken = [0] * len(self.taken)
         Borrowed.__init__ = no_taken_init
+    elif control == 'live_save_l3':
+        borrow_saved['borrow_saves'] = Borrowed.borrow_saves
+        def live_save(self, runs):
+            borrow_saved['borrow_saves'](self, runs)
+            for first, last, k in runs:
+                # Change both ends to a live register the instruction does not name.
+                live = self.busy[first] & ~(self.touch[first] | self.never | self.taken[first] | 3)
+                if live:
+                    self.save_registers[first, k] = self.save_registers[last, k] = live.bit_length() - 1
+                    break
+        Borrowed.borrow_saves = live_save
     elif control == 'held_busy_l3':
         borrow_saved['kept'] = Borrowed.kept
         orig_kept_busy = Borrowed.kept

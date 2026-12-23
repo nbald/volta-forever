@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::fast::{RegSet, regset_clear, regset_intersects, regset_is_empty, regset_set};
 
 use crate::assemble;
-use crate::decode::{Decoder, LETTER_R, LETTER_U};
+use crate::decode::{Decoder, LETTER_P, LETTER_R, LETTER_U};
 use crate::field;
 use crate::generated::special::*;
 
@@ -510,6 +510,13 @@ pub(super) fn translate_function(
                 ctx.dec70.decode_arc(item.word)
             };
             let Some(ref d70) = d70 else { continue };
+            // Let R2P finish before the program can overwrite its source.
+            if item.what == "restore" && !borrow.save_registers.is_empty() {
+                let delay = crate::distance::longest(LETTER_P, d70);
+                if super::stall_of(item.word) < delay {
+                    item.word = super::with_stall(item.word, delay, false);
+                }
+            }
             let board = ((item.word >> WRITE_BARRIER) & 7) as u32;
             let mut written: RegSet = [0; 4];
             for &(l, r) in &d70.writes {
@@ -626,6 +633,15 @@ fn apply_borrowed_mines(
     regset_clear(&mut mine, 0);
     regset_clear(&mut mine, 1);
     regset_clear(&mut mine, 255);
+    // P2R writes the borrowed register at the first instruction of the run.
+    if !borrow.save_registers.is_empty() {
+        for &(k, _) in predicates.saves.get(&i).into_iter().flatten() {
+            regset_set(&mut mine, borrow.save_registers[&(i, k)]);
+        }
+        if let Some(&(_, Some(k))) = predicates.scratch_at.get(&i) {
+            regset_set(&mut mine, borrow.save_registers[&(i, k)]);
+        }
+    }
     // A held uniform predicate's register, where it is written and that register is
     // one of the program's (not above).
     for &(q, _p, _reads, writes) in predicates.held.get(&i).into_iter().flatten() {

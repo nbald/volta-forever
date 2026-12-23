@@ -417,7 +417,8 @@ pub(super) fn translate_with_threads(
                     }
                 };
 
-                let mut attempt = |do_pairs: bool,
+                let mut translate = |do_pairs: bool,
+                                   borrow_saves: bool,
                                    borrow_level: u32,
                                    top_override: Option<u32>,
                                    gave_up: &[String]|
@@ -469,6 +470,10 @@ pub(super) fn translate_with_threads(
                     };
                     let mut borrowed = if borrow_level > 0 {
                         let all_in_memory = borrow_level == 3 && (opts.borrow == 3 || opts.borrow == 8);
+                        let top_override = top_override.or_else(|| {
+                            (borrow_level == 3 && opts.borrow == 8 && fs[0].product_count > 0)
+                                .then(|| fs[0].highest + 16)
+                        });
                         Some(get_borrowed_prep()?.instantiate(fs[0], all_in_memory, top_override))
                     } else {
                         None
@@ -508,6 +513,12 @@ pub(super) fn translate_with_threads(
                                 )));
                             }
                         }
+                        let saves = if borrow_saves {
+                            b.borrow_saves(&predicates[0].save_runs)?;
+                            0
+                        } else {
+                            saves
+                        };
                         let placed = placement(
                             b.top + 1,
                             &[],
@@ -684,6 +695,18 @@ pub(super) fn translate_with_threads(
                 type Tried = Result<Vec<(usize, TransResult)>, Refused>;
                 type AttemptFn<'a> = dyn FnMut(bool, u32, Option<u32>, &[String]) -> Tried + 'a;
                 let empty_gave_up: Vec<String> = Vec::new();
+                // A save can leave too little room for a temporary later in
+                // the run. Retry the entire function, including home placement.
+                let mut attempt = |pairs, level, top: Option<u32>, reasons: &[String]| {
+                    if level == 3 && saves != 0 {
+                        if let Ok(result) = translate(pairs, true, level, top, reasons) {
+                            return Ok(result);
+                        }
+                        let reserved = top.map(|t| t.saturating_sub(saves));
+                        return translate(pairs, false, level, reserved, reasons);
+                    }
+                    translate(pairs, false, level, top, reasons)
+                };
                 let usual = |attempt: &mut AttemptFn<'_>| {
                     let r = if opts.borrow > 0 && alone {
                         attempt(true, 2, None, &[])
@@ -712,10 +735,7 @@ pub(super) fn translate_with_threads(
 
                 let chosen: Tried = 'chain: {
                     if opts.borrow == 8 && alone {
-                        let f = &fs[0];
-                        let extra: u32 = if f.product_count > 0 { 16 } else { 0 };
-                        let top_for_8 = if extra > 0 { Some(f.highest + extra) } else { None };
-                        match attempt(false, 3, top_for_8, &empty_gave_up) {
+                        match attempt(false, 3, None, &empty_gave_up) {
                             Ok(d) => Ok(d),
                             Err(ref err) => {
                                 logs.borrow_mut().push(format!("level 3 failed for {}: {}", fs[0].name, err.0));
@@ -764,7 +784,7 @@ pub(super) fn translate_with_threads(
                             let info = info_sec[gslots[0]].map_or(&[][..], |ii| e.sections[ii].data.as_slice());
                             let limit = super::block_registers::budget(f.registers, info);
                             if normal[0].1.count > limit && !relocations.contains_key(&indices[0]) && f.tables.is_empty() {
-                                let top = limit.saturating_sub(3).saturating_sub(saves);
+                                let top = limit.saturating_sub(3);
                                 for (pairs, level, bound) in [(true, 1, None), (true, 2, None), (false, 3, Some(top))] {
                                     if let Ok(candidate) = attempt(pairs, level, bound, &gave_up)
                                         && candidate[0].1.count <= limit
@@ -821,7 +841,7 @@ pub(super) fn translate_with_threads(
                     } else if opts.borrow >= 4 && alone {
                         let f = &fs[0];
                         let budget = (f.registers.div_ceil(8) * 8).clamp(32, 255);
-                        let top_for_l3 = Some(budget.saturating_sub(3).saturating_sub(saves));
+                        let top_for_l3 = Some(budget.saturating_sub(3));
                         struct Best {
                             count: u32,
                             level: u32,
@@ -994,7 +1014,7 @@ pub(super) fn translate_with_threads(
                     return Ok(chosen);
                 }
                 if opts.borrow > 0 && alone {
-                    let top = limit.saturating_sub(3).saturating_sub(saves);
+                    let top = limit.saturating_sub(3);
                     for (pairs, level, bound) in [(true, 1, None), (true, 2, None), (false, 3, Some(top))] {
                         if let Ok(candidate) = attempt(pairs, level, bound, &empty_gave_up)
                             && count(&candidate) <= limit

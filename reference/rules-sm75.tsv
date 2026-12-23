@@ -34,6 +34,7 @@ imad_wide__RUR_RUR	imad_wide__RRR_RRR	5378
 imad_x__RRU_RRU	imad_x__RRR_RRR	274
 isetp__RUR_RUR	isetp__RRR_RR	50013
 lea_hi_noimm__RUR_RUR	lea_hi_noimm__RRR_RRR	12
+lea_hi_noimm_sx32__RUR_RUR	lea_hi_noimm_sx32__RRR_RRR	1
 lea_hi_noimm_sx32_x__RUR_RUR	lea_hi_noimm_sx32_x__RRR_RRR	1499
 lea_hi_noimm_x__RUR_RUR	lea_hi_noimm_x__RRR_RRR	6769
 lea_lo_noimm__RUR_RUR	lea_lo_noimm__RRR_RRR	10577

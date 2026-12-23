@@ -1,5 +1,31 @@
 # Changes
 
+## Unreleased
+
+### Fixed
+
+- The second translation at launch (`VF_FIT=1`) could give a kernel one register more than it declares, to
+  save a predicate around a minimum: 65 for 64, which a V100 refuses for blocks of 1,024 threads
+  (error 701). `block_topk_reg_kernel<33>` of PolyStrata met this with a prompt of 4,995 tokens. At level
+  3 the predicate is now saved in a register of the program that holds nothing there, when there is one.
+  No translation at the default setting changes in the files compared (30 sm_75 cubins of `strata-poly`
+  v0.2.20-poly.13 and the 23 of `tests/kernels/translate`).
+- `LEA.HI.SX32` with a uniform source (`lea_hi_noimm_sx32__RUR_RUR`: the high word of a sign-extended,
+  shifted 32-bit number, plus a value that is the same for the warp) had no rule, so every kernel that
+  holds one was refused (issue #40: `poly_down_lds_kernel` of PolyStrata, without which its Qwen4 engine
+  ends at the first token). It maps to `LEA.HI.SX32` on ordinary registers, as `LEA.HI` with a uniform
+  source does already. In the 30 sm_75 cubins of `strata-poly` v0.2.20-poly.13, 95 functions that were
+  refused are translated, and no function translated before is translated otherwise. That engine then
+  answers a prompt with Qwen4-35B-A3B on a V100, with `--no-graphs --no-draft`, or with its graphs and
+  `VF_BORROW=9`: at the default setting its graph is still refused by the driver (error 701).
+
+### Tests
+
+- `tests/kernels/translate/k_lea.cu` (`translated-k_lea` of `tests/gpu/run.sh`), compared with the native
+  sm_70 build and with what the CPU computes, and a unit test of five words in `crates/vf-sass/src/rule.rs`.
+- `tests/kernels/translate/k_save.cu` (`translated-k_save`): a kernel of 64 registers with a predicate to
+  save, in blocks of 1,024 threads, compared in the same two ways. A control, `live_save_l3`.
+
 ## 0.1.7 (2026-12-01)
 
 ### Fixed

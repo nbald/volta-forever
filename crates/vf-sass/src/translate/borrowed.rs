@@ -374,6 +374,7 @@ impl BorrowedPrepared {
             homes,
             spans,
             used,
+            save_registers: HashMap::new(),
             everything: false,
             slots: HashMap::new(),
             predicate_slots: HashMap::new(),
@@ -405,7 +406,7 @@ pub(super) struct Borrowed {
     pub(super) highest: u32,
     /// At each instruction: a bit set of registers that are alive, read or written there.
     pub(super) busy: Arc<Vec<RegSet>>,
-    /// At each instruction: a bit set of registers taken by homes of uniform registers.
+    /// At each instruction: a bit set of registers taken by homes, held predicates or saves.
     pub(super) taken: Vec<RegSet>,
     /// At each instruction: a bit set of registers read or written by the instruction itself
     /// (for `victims_at`: registers the instruction does not touch can be put in the frame).
@@ -419,6 +420,8 @@ pub(super) struct Borrowed {
     pub(super) spans: HashMap<u32, Vec<usize>>,
     /// The ordinary registers taken for homes or for the pool.
     pub(super) used: HashSet<u32>,
+    /// (Instruction at either end of a save, slot) -> borrowed register.
+    pub(super) save_registers: HashMap<(usize, u32), u32>,
     /// Level 3: everything at the instruction.
     pub(super) everything: bool,
     /// {uniform register: its word in the frame}.
@@ -498,8 +501,7 @@ impl Borrowed {
     }
 
     /// A register that holds nothing at any instruction of `span` and is no home there:
-    /// taken through all of it. For a uniform predicate held in a register between the
-    /// instructions that name it, at level 3. None when there is none.
+    /// taken through all of it. For held and saved predicates at level 3.
     pub(super) fn kept(&mut self, span: &[usize]) -> Option<u32> {
         let mut union = regset_empty();
         for &i in span {
@@ -516,6 +518,21 @@ impl Borrowed {
             }
         }
         None
+    }
+
+    /// Reserve the whole run, including both ends. On failure the caller
+    /// starts over with the original budget and dedicated save registers.
+    pub(super) fn borrow_saves(&mut self, runs: &[(usize, usize, u32)]) -> Result<(), Refused> {
+        for &(first, last, k) in runs {
+            let span: Vec<_> = (first..=last).collect();
+            let r = self
+                .kept(&span)
+                .filter(|&r| r <= self.highest)
+                .ok_or_else(|| Refused("no free program register for a predicate save".into()))?;
+            self.save_registers.insert((first, k), r);
+            self.save_registers.insert((last, k), r);
+        }
+        Ok(())
     }
 
     /// A word of the frame for each uniform register that has no home (the two of a pair

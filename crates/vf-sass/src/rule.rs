@@ -227,4 +227,48 @@ mod tests {
             assert_eq!(mapped, expected, "{}", insn.name);
         }
     }
+
+    #[test]
+    fn remap_signed_high_address_with_a_uniform_source() {
+        // Verified with nvdisasm -b SM75 and nvdisasm -b SM70; ordinary registers start at R100.
+        // The first three are of k_lea.sm75.cubin; the last two have the negate bit and a guard put in
+        // (and none has the reuse hint, which a rule does not keep).
+        let cases = [
+            // LEA.HI.SX32 R7, R2, UR11, 0x1f -> LEA.HI.SX32 R7, R2, R111, 0x1f
+            (
+                0x000fe2000f8ffaff_0000000b02077c11_u128,
+                0x000fe200078ffaff_0000006f02077211_u128,
+            ),
+            // LEA.HI.SX32 R4, R2, UR16, 0x1 -> LEA.HI.SX32 R4, R2, R116, 0x1
+            (
+                0x000fe2000f8f0aff_0000001002047c11_u128,
+                0x000fe200078f0aff_0000007402047211_u128,
+            ),
+            // LEA.HI.SX32 R3, R2, UR17, 0x1c -> LEA.HI.SX32 R3, R2, R117, 0x1c
+            (
+                0x000fe2000f8fe2ff_0000001102037c11_u128,
+                0x000fe200078fe2ff_0000007502037211_u128,
+            ),
+            // LEA.HI.SX32 R7, R2, -UR11, 0x1f -> LEA.HI.SX32 R7, R2, -R111, 0x1f
+            (
+                0x000fe2000f8ffaff_8000000b02077c11_u128,
+                0x000fe200078ffaff_8000006f02077211_u128,
+            ),
+            // @!P1 LEA.HI.SX32 R4, R2, UR16, 0x1 -> @!P1 LEA.HI.SX32 R4, R2, R116, 0x1
+            (
+                0x000fe2000f8f0aff_0000001002049c11_u128,
+                0x000fe200078f0aff_0000007402049211_u128,
+            ),
+        ];
+        let mut decoder = Decoder::new(75);
+        for (source, expected) in cases {
+            let insn = decoder.decode(source).unwrap();
+            let target = rule_of_target(insn.class_id).expect(insn.name);
+            let rule = find_rule(insn.name, target, "").unwrap();
+            let Applied::Word(mapped) = apply(rule, source, &|ur| Some(100 + ur), &Some) else {
+                panic!("failed to map {}", insn.name);
+            };
+            assert_eq!(mapped, expected, "{}", insn.name);
+        }
+    }
 }
