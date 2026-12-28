@@ -2255,12 +2255,57 @@ static cublasStatus_t serve(Call *c, int path, int *reason)
 
 /* ---- cublasGemmEx, cublasGemmStridedBatchedEx and their 64-bit forms -------------------- */
 
+/* Separate launches lose to the batched kernel on shorter sequences. The
+ * bounds here also precede all products used in the address-range checks.
+ * Limit the work submitted by a single call; never inspect device arrays. */
+static int adaptive_batch(int64_t m, int64_t n, int64_t k, int64_t batch)
+{
+    if (batch != 2 && batch != 4 && batch != 8) return 0;
+    if (m == 1024 && n == m && k == m) return 1;
+    if (batch > 4 || m < 1024 || m > 2048 || m % 512 != 0) return 0;
+    if (m == n) return k == 256 || k == 512 || k == 1024;
+    if (m != k) return 0;
+    return n == 256 || n == 512 || n == 1024 ||
+           ((batch == 2 || m >= 1536) && (n == 64 || n == 128));
+}
+
 static cublasStatus_t legacy(int api, cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
                              int64_t m, int64_t n, int64_t k, const void *alpha, const void *A, cudaDataType Atype,
                              int64_t lda, long long strideA, const void *B, cudaDataType Btype, int64_t ldb,
                              long long strideB, const void *beta, void *C, cudaDataType Ctype, int64_t ldc,
                              long long strideC, cublasComputeType_t computeType, cublasGemmAlgo_t algo, int64_t batch)
 {
+    /* Eager independent dense products only. Do not read device pointer arrays.
+     * beta=0 and disjoint ranges allow a later FWD to reissue the original
+     * operation. A failure after a write remains an error. Counters per member. */
+    if (cfg.adaptive && cfg.tc && !cfg.verify && (api == API_SB || api == API_SB64) &&
+        !cfg.robust && adaptive_batch(m, n, k, batch) &&
+        handle && alpha && beta && A && B && C && aligned16(A) && aligned16(B) && aligned16(C) &&
+        op_ok(transa) && op_ok(transb) && Atype == CUDA_R_16BF && Btype == Atype && Ctype == Atype &&
+        computeType == CUBLAS_COMPUTE_32F && algo == CUBLAS_GEMM_DEFAULT &&
+        lda == (transa == CUBLAS_OP_N ? m : k) && ldb == (transb == CUBLAS_OP_N ? k : n) &&
+        ldc == m && strideA == m*k && strideB == n*k && strideC == m*n) {
+        const uintptr_t x = (uintptr_t)A, y = (uintptr_t)B, z = (uintptr_t)C;
+        const uintptr_t xe = x + 2*strideA*batch, ye = y + 2*strideB*batch, ze = z + 2*strideC*batch;
+        cublasPointerMode_t pm;
+        cudaStream_t stream = NULL;
+        CUgraph graph = NULL;
+        unsigned long long capture = 0;
+        if (xe > x && ye > y && ze > z && !overlap(x,xe,z,ze) && !overlap(y,ye,z,ze) &&
+            handle_state(handle) && !cb.GetStream(handle,&stream) &&
+            capture_of((CUstream)stream,&capture,&graph) == 0 &&
+            !cb.GetPointerMode(handle,&pm) && pm == CUBLAS_POINTER_MODE_HOST &&
+            *(const float *)alpha == 1.f && *(const float *)beta == 0.f) {
+            for (int64_t i = 0; i < batch; ++i) {
+                cublasStatus_t result = legacy(api,handle,transa,transb,m,n,k,alpha,
+                    (const unsigned short *)A + i*strideA,Atype,lda,strideA,
+                    (const unsigned short *)B + i*strideB,Btype,ldb,strideB,beta,
+                    (unsigned short *)C + i*strideC,Ctype,ldc,strideC,computeType,algo,1);
+                if (result != CUBLAS_STATUS_SUCCESS) return result;
+            }
+            return CUBLAS_STATUS_SUCCESS;
+        }
+    }
     atomic_fetch_add_explicit(&st_calls[api], 1, memory_order_relaxed);
     int reason = R_TYPES, path = PATH_NONE;
     if (Atype != CUDA_R_16BF || Btype != CUDA_R_16BF || (Ctype != CUDA_R_16BF && Ctype != CUDA_R_32F) ||

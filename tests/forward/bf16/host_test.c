@@ -1411,6 +1411,23 @@ int main(int argc, char **argv)
                 g.ldc += 1;
                 expect_forwarded("adaptive padded ldc", &g, R_DOMAIN);
             }
+    } else if (!strcmp(mode, "adaptive-batch")) {
+        /* Production entry, not a copy of the dispatch predicate. A broadcast,
+         * an overlapping output and a nonzero beta must not be split. */
+        const float one = 1.f, zero = 0.f;
+        for (int i = 0; i < 7; ++i) {
+            int m = i == 1 ? 512 : 1024, n = i == 6 ? 1024 : 128;
+            int batch = i == 2 ? 4 : 2;
+            take();
+            const cublasStatus_t st = v.GemmSB(H, CUBLAS_OP_N, CUBLAS_OP_N, m, n, m, &one,
+                DEV(1), CUDA_R_16BF, m, i == 3 ? 0 : m*m, DEV(2), CUDA_R_16BF, m, m*n,
+                i == 4 ? &one : &zero, i == 5 ? DEV(1) : DEV(3), CUDA_R_16BF, m, m*n,
+                batch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            take();
+            int split = i == 0 || i == 6;
+            CHECK(st == 0 && count("gemmsb ") == !split &&
+                  count("launch vf_bf16_epilogue") == (split ? 2 : 0), "adaptive batch case %d", i);
+        }
     } else if (!strcmp(mode, "rule")) {
         if (!rt_counters) printf("FAIL  not the test build of the runtime\n"), ++failures;
         tc_rule();

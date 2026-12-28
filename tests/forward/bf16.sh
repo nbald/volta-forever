@@ -96,6 +96,10 @@ run rule "$out/test" VF_CUBLAS_BF16_TC=1 -- rule
 pass rule "the paths' rule: the path or the reason of each class of (n, m k, k), the tensor-core path from k = 768, TN only, not tall and narrow; a fine-tuning step's products"
 run adaptive "$out/test" VF_CUBLAS_BF16_ADAPTIVE=1 -- adaptive
 pass adaptive "adaptive: BF16 layouts and short FP32 or padded fallback"
+run adaptive-batch "$out/test" VF_CUBLAS_BF16_ADAPTIVE=1 -- adaptive-batch
+pass adaptive-batch "adaptive: packed batches only, no alias, broadcast or accumulation"
+run adaptive-batch-off "$out/test" VF_CUBLAS_BF16_ADAPTIVE=0 -- adaptive-batch
+fails adaptive-batch-off "adaptive batch disabled" "adaptive batch case 0"
 run adaptive-off "$out/test" VF_CUBLAS_BF16_ADAPTIVE=0 -- adaptive
 fails adaptive-off "adaptive disabled" "adaptive: layout 0 0 not served"
 run adaptive-safe "$out/test" VF_CUBLAS_BF16_ADAPTIVE=1 VF_SAFE=1 -- adaptive
