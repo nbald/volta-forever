@@ -1,5 +1,26 @@
 # volta-forever: known limits
 
+**Experimental Adaptive.** Only the explicit `VF_CUBLAS_BF16_ADAPTIVE=1` selects
+the new policy. It is not a drop-in guarantee of equal bits, rate or convergence.
+It keeps the existing skinny rule unless disabled. Other candidates require
+aligned operands and leading dimensions, m/n/k multiples of eight, m in
+[128,131072], n in [64,131072], k in [256,16384] (at least 768 for FP32 output).
+All existing attribute, alias, context and stream checks still apply. Captured
+tensor-core calls are forwarded; no allocator nodes are added to such graphs.
+Temporary storage can reach 96 MiB per simultaneous call plus vector metadata.
+The data-dependent fallback can cost more than forwarding. No claim of a speed
+floor for arbitrary input distributions or shapes. The original TC rules below
+describe the original switch, not the Adaptive policy.
+
+Strided batches: only eager, disjoint tightly packed BF16 products with
+default algorithm, host alpha=1 and beta=0 and one of these sizes
+are candidates for separate products. Statistics count the members.
+For batch 2 or 4, m is 1024, 1536 or 2048. Either n=m and k is 256, 512
+or 1024, or k=m and n is 256, 512 or 1024 (also 64 and 128, except
+with batch 4 and m=1024). Batch 8 is restricted to m=n=k=1024.
+Robust, verification, graph capture, pointer-array products and other shapes
+keep the normal batched route. A single batch retains the legacy GEMM policy.
+
 What does not work through the layer, what is slower, and what was not tried. Everything was
 measured on one Tesla V100 with driver 580.178.04 and no switch set; a figure carries its date
 where it is not from the build of this release. `docs/` says how each figure was obtained:

@@ -1322,7 +1322,8 @@ path1=$bL:$bB:$bF:$bC
 # to run a command and to print the environment (status 2, nothing printed), with a line that
 # has WANTED; else $_why says what it did.
 bfclean() {
-    env -u LD_LIBRARY_PATH -u LD_AUDIT -u VF_AUDIT_MAP -u VF_CUBLAS_BF16_TC -u VF_CUBLAS_BF16_SKINNY "$@"
+    env -u LD_LIBRARY_PATH -u LD_AUDIT -u VF_AUDIT_MAP -u VF_CUBLAS_BF16_TC -u VF_CUBLAS_BF16_SKINNY \
+        -u VF_CUBLAS_BF16_ADAPTIVE -u VF_ADAPTIVE_ROBUST -u VF_ADAPTIVE_VERIFY "$@"
 }
 envvar() {
     (unset "$2"; eval "$1"; eval 'printf "%s" "${'"$2"'-unset}"')
@@ -1374,6 +1375,20 @@ if [ "$(envvar "$e" VF_AUDIT_MAP)" = "$map1" ] && [ "$(envvar "$e" LD_LIBRARY_PA
     pass "$name"
 else
     fail "$name" "env: $e; run: $r; --no-audit: $rn; under itself: $rr"
+fi
+
+name="bf16-adaptive"
+e=$(bfclean VF_CUBLAS_BF16_ADAPTIVE=1 VF_ADAPTIVE_ROBUST=1 VF_ADAPTIVE_VERIFY=1 "$bvf" env) || true
+r=$(bfclean VF_ADAPTIVE_ROBUST=1 VF_ADAPTIVE_VERIFY=1 "$bvf" sh -c "$seen") || true
+if [ "$(envvar "$e" VF_AUDIT_MAP)" = "$map1" ] && [ "$(envvar "$e" LD_LIBRARY_PATH)" = "$path1" ] \
+    && [ "$(envvar "$e" VF_CUBLAS_BF16_ADAPTIVE)" = 1 ] && [ "$(envvar "$e" VF_ADAPTIVE_ROBUST)" = 1 ] \
+    && [ "$(envvar "$e" VF_ADAPTIVE_VERIFY)" = 1 ] && [ "$r" = "$path0|$map0|unset|unset" ] \
+    && ! bfclean VF_ADAPTIVE_VERIFY=2 "$bvf" env >/dev/null 2>&1 \
+    && ! bfclean VF_ADAPTIVE_ROBUST=on "$bvf" env >/dev/null 2>&1 \
+    && ! bfclean VF_CUBLAS_BF16_ADAPTIVE=on "$bvf" env >/dev/null 2>&1; then
+    pass "$name"
+else
+    fail "$name" "env: $e; modifiers alone: $r; check that nonbinary values are refused"
 fi
 
 name="bf16-skinny"

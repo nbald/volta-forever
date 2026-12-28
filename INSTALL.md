@@ -608,6 +608,9 @@ that loaded it, not by a child made with `fork()`.
 | `VF_CUDA12` | found (section 2) | The directory of the CUDA 12.9.2 libraries (`--cuda12` comes first). `vf ptxas` takes `bin/ptxas` beside it |
 | `VF_QUIET` | `0` | `1`: no line when the CUDA 12.9.2 libraries are not found |
 | `VF_VENV` | unset | `0`: a Python of an environment made by `vf venv` starts as it is, not through the layer |
+| `VF_CUBLAS_BF16_ADAPTIVE` | `0` | `1`: select the two BF16 variants, enabling the experimental eager policy instead of the TC shape rule. Approximate results. Use `VF_SAFE=1` to disable non-reference arithmetic. See LIMITS.md. |
+| `VF_ADAPTIVE_ROBUST` | `0` | With Adaptive, use the original 256-wide partials, 32 MiB workspace target and original strided converter. Not bit equivalence. |
+| `VF_ADAPTIVE_VERIFY` | `0` | With Adaptive, enable the existing BF16 verifier for skinny results and fallback elements. This is not an independent check of every tensor-core value. |
 | `VF_PTXAS_REAL` | `bin/ptxas` beside `VF_CUDA12`, else `/usr/local/cuda-12.9/bin/ptxas` | The CUDA 12.9 assembler that `vf ptxas` runs |
 | `VF_JIT_LINEINFO` | unset | `1`: `NVCC_APPEND_FLAGS` gains `-lineinfo` and `CUTE_DSL_LINEINFO=1` is set, so that compilers run by the program keep the PTX of what they build, for a program told 8.0 or later ("What the launcher sets", above) |
 | `VF_CUBLAS_BF16_TC` | `0` | `1`: `libcublas.so.13` and `libcublasLt.so.13` are the bf16 cuBLAS variants of `forward/bf16tc`, whose runtime library reads the variable. The launcher refuses to run when they are not installed ("The bf16 cuBLAS variants", above). `0` or `1` |

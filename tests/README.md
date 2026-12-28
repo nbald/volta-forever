@@ -191,6 +191,9 @@ Where the GPU scripts write:
   functions through the forwarding library and gets the host's result, five of them again under
   `CUDA_MODULE_LOADING=EAGER` (cuBLAS is exercised by `run.sh`, under both loading modes).
 - `forward-bf16.sh`: the opt-in bf16 cuBLAS variants on a V100, with a test build of their
+  runtime. The `bf16-adaptive` case judges served products from k=256 using the existing
+  acceptance policy in both grouping modes; the host suite checks activation and negative
+  controls for the switch. Other cases exercise the unmodified policies in the
   runtime: the skinny path's results bit for bit against cuBLAS 12.9 where it serves, and the
   inputs that tell a fused multiply-add chain, a multiply-and-add chain and the epilogue's orders
   apart (`bf16-arith.c`); the tensor-core path within 32 units of 2^-24 sum |a b| of fp64,
