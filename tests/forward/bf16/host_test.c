@@ -1395,6 +1395,39 @@ int main(int argc, char **argv)
         h6_captured();
         h7_lt_allowlist();
         h5_internal_gemm();
+    } else if (!strcmp(mode, "adaptive")) {
+        for (int ta = 0; ta < 2; ++ta)
+            for (int tb = 0; tb < 2; ++tb) {
+                G g = gemm(ta, tb, 512, 256, 512);
+                g.ct = CUDA_R_16BF;
+                take();
+                const cublasStatus_t st = call(&g);
+                take();
+                CHECK(st == 0 && count("gemmex ") == 0 && count("launch vf_bf16_epilogue") == 1,
+                      "adaptive: layout %d %d not served", ta, tb);
+                g.ct = CUDA_R_32F;
+                expect_forwarded("adaptive short fp32", &g, R_SHORT_K);
+                g.ct = CUDA_R_16BF;
+                g.ldc += 1;
+                expect_forwarded("adaptive padded ldc", &g, R_DOMAIN);
+            }
+    } else if (!strcmp(mode, "adaptive-batch")) {
+        /* Production entry, not a copy of the dispatch predicate. A broadcast,
+         * an overlapping output and a nonzero beta must not be split. */
+        const float one = 1.f, zero = 0.f;
+        for (int i = 0; i < 7; ++i) {
+            int m = i == 1 ? 512 : 1024, n = i == 6 ? 1024 : 128;
+            int batch = i == 2 ? 4 : 2;
+            take();
+            const cublasStatus_t st = v.GemmSB(H, CUBLAS_OP_N, CUBLAS_OP_N, m, n, m, &one,
+                DEV(1), CUDA_R_16BF, m, i == 3 ? 0 : m*m, DEV(2), CUDA_R_16BF, m, m*n,
+                i == 4 ? &one : &zero, i == 5 ? DEV(1) : DEV(3), CUDA_R_16BF, m, m*n,
+                batch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            take();
+            int split = i == 0 || i == 6;
+            CHECK(st == 0 && count("gemmsb ") == !split &&
+                  count("launch vf_bf16_epilogue") == (split ? 2 : 0), "adaptive batch case %d", i);
+        }
     } else if (!strcmp(mode, "rule")) {
         if (!rt_counters) printf("FAIL  not the test build of the runtime\n"), ++failures;
         tc_rule();

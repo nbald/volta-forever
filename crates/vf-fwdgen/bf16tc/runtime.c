@@ -136,6 +136,7 @@ extern const unsigned char vf_bf16_fatbin[] __attribute__((visibility("hidden"))
 
 static struct {
     int tc, skinny, level;
+    int adaptive, robust;
     int safe;           /* VF_SAFE=1: the layer's conservative setting; the tensor-core path serves nothing */
     int tc_safe;        /* VF_CUBLAS_BF16_TC=1 turned off by VF_SAFE=1: its calls are counted for safe mode */
     int measured_build; /* the cuBLAS the skinny path's rule was measured on */
@@ -606,8 +607,12 @@ static void init(void)
     if (mk && *mk) cfg.tc_min_k = atoi(mk);
 #endif
     cfg.tc = switch_value("VF_CUBLAS_BF16_TC", 0);
+    cfg.adaptive = switch_value("VF_CUBLAS_BF16_ADAPTIVE", 0);
+    cfg.robust = cfg.adaptive && switch_value("VF_ADAPTIVE_ROBUST", 0);
+    if (cfg.adaptive) cfg.tc = 1;
     cfg.skinny = switch_value("VF_CUBLAS_BF16_SKINNY", cfg.tc);
     cfg.verify = switch_value("VF_CUBLAS_BF16_VERIFY", 0);
+    if (cfg.adaptive && switch_value("VF_ADAPTIVE_VERIFY", 0)) cfg.verify = 1;
     /* VF_SAFE=1 keeps the conservative paths: the tensor-core path, whose results differ from 12.9's,
      * serves nothing whatever VF_CUBLAS_BF16_TC says; the skinny path, which gives 12.9's bits, stays. Only
      * the exact value 1 turns safe mode on; any other value (empty, 0, true, yes, " 1", ...) leaves it off. */
@@ -617,6 +622,7 @@ static void init(void)
     if (safe && strcmp(safe, "1") != 0 && strcmp(safe, "0") != 0 && !cfg.safe)
         say("VF_SAFE=%s is not 1: safe mode stays off", safe);
     if (cfg.safe && cfg.tc) {
+        cfg.adaptive = 0;
         say("VF_SAFE=1: the tensor-core path serves nothing, whatever VF_CUBLAS_BF16_TC says");
         cfg.tc = 0;
         cfg.tc_safe = !CONTROL("safe-domain"); /* control: counted as outside the paths' domains, as before */
@@ -772,8 +778,8 @@ static void setup_kernels(Ctx *x)
     atomic_store_explicit(&x->kernels, 1, memory_order_release);
     static atomic_int said;
     if (!atomic_exchange(&said, 1))
-        SAY(1, "bf16 products served by the skinny path %s, by the tensor-core path %s (TN, outside graph captures)",
-            cfg.skinny ? "on" : "off", cfg.tc ? "on" : "off");
+        SAY(1, "bf16 products served by the skinny path %s, by the tensor-core path %s (%s, outside graph captures)",
+            cfg.skinny ? "on" : "off", cfg.tc ? "on" : "off", cfg.adaptive ? "adaptive" : "TN");
     return;
 fail:
     atomic_store_explicit(&x->kernels, -1, memory_order_release);
@@ -1158,6 +1164,15 @@ static int choose_path(const Shape *s, int *reason)
      * n = 2 to 512 agreed): giving that GEMM a zero second column is the expected remedy (not run on a
      * GPU). */
     const long long m = s->m, n = s->n, k = s->k;
+    /* Opt-in class, independent of application names. Standard checks below
+     * the selector still validate handles, descriptors, streams and aliases. */
+    if (cfg.adaptive && cfg.tc) {
+        if (m >= 128 && n >= 64 && k >= 256 && k <= VF_TC_MAX_K &&
+            m <= 131072 && n <= 131072 && s->aligned && ((m | n | k) & 7) == 0)
+            return PATH_TC;
+        *reason = not_sequential == 2 ? R_BUILD : not_sequential ? R_SEQ : R_DOMAIN;
+        return PATH_NONE;
+    }
     if ((cfg.tc || cfg.tc_safe) && (m * k >= VF_TC_GATE_MK || n >= VF_TC_GATE_N)) {
         if (k > VF_TC_MAX_K && !CONTROL("tc-k")) {
             *reason = R_K;
@@ -1794,15 +1809,19 @@ static size_t plan_layout(Plan *p, long long MS, long long NS, long long LA, lon
 static int make_plan(const Call *c, Plan *p)
 {
     const long long k = c->k, m = c->m, n = c->n;
-    const size_t cap = VF_CHUNK_BYTES;
-    if (k <= VF_S) {
+    /* Long fp16 products with fp32 outputs violate the bias bound on same-sign
+     * inputs. Keep the original partials and short-k gate for those outputs. */
+    const int fast = cfg.adaptive && !cfg.robust && c->o.dtype;
+    const size_t cap = fast ? (96u << 20) : VF_CHUNK_BYTES;
+    const long long slice = fast ? 4096 : VF_S;
+    if (k <= slice) {
         p->ns = 1;
         p->kp = rup(k, 8);
         p->Ls = p->kp;
     } else {
-        p->ns = (int)((k + VF_S - 1) / VF_S);
-        p->Ls = VF_S;
-        p->kp = p->ns * (long long)VF_S;
+        p->ns = (int)((k + slice - 1) / slice);
+        p->Ls = slice;
+        p->kp = p->ns * slice;
     }
     p->a_contig = c->opA == 1; /* op(A) = A^T: rows of op(A) are columns of A, contiguous along k */
     p->b_contig = c->opB == 0; /* op(B) = B: columns contiguous along k */
@@ -2084,6 +2103,15 @@ static cublasStatus_t run_tc(const Call *c, int *reason)
                 s1->vec = p.b_contig && (uintptr_t)c->B % 16 == 0 && c->ldb % 8 == 0;
                 s1->nblocks = p.b_contig ? (nc + 7) / 8 : (nc + 63) / 64;
             }
+            if (cfg.adaptive && !cfg.robust) {
+                for (int i = 0; i < 2; ++i) {
+                    VfSeg *seg = &sa.seg[i];
+                    if (seg->R && !seg->contig) {
+                        seg->vec = 2;
+                        seg->nblocks = (seg->R + 15) / 16;
+                    }
+                }
+            }
             sa.k = c->k;
             sa.kp = (int)p.kp;
             r = INJECT("scale") ? CUDA_ERROR_LAUNCH_FAILED
@@ -2227,12 +2255,57 @@ static cublasStatus_t serve(Call *c, int path, int *reason)
 
 /* ---- cublasGemmEx, cublasGemmStridedBatchedEx and their 64-bit forms -------------------- */
 
+/* Separate launches lose to the batched kernel on shorter sequences. The
+ * bounds here also precede all products used in the address-range checks.
+ * Limit the work submitted by a single call; never inspect device arrays. */
+static int adaptive_batch(int64_t m, int64_t n, int64_t k, int64_t batch)
+{
+    if (batch != 2 && batch != 4 && batch != 8) return 0;
+    if (m == 1024 && n == m && k == m) return 1;
+    if (batch > 4 || m < 1024 || m > 2048 || m % 512 != 0) return 0;
+    if (m == n) return k == 256 || k == 512 || k == 1024;
+    if (m != k) return 0;
+    return n == 256 || n == 512 || n == 1024 ||
+           ((batch == 2 || m >= 1536) && (n == 64 || n == 128));
+}
+
 static cublasStatus_t legacy(int api, cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
                              int64_t m, int64_t n, int64_t k, const void *alpha, const void *A, cudaDataType Atype,
                              int64_t lda, long long strideA, const void *B, cudaDataType Btype, int64_t ldb,
                              long long strideB, const void *beta, void *C, cudaDataType Ctype, int64_t ldc,
                              long long strideC, cublasComputeType_t computeType, cublasGemmAlgo_t algo, int64_t batch)
 {
+    /* Eager independent dense products only. Do not read device pointer arrays.
+     * beta=0 and disjoint ranges allow a later FWD to reissue the original
+     * operation. A failure after a write remains an error. Counters per member. */
+    if (cfg.adaptive && cfg.tc && !cfg.verify && (api == API_SB || api == API_SB64) &&
+        !cfg.robust && adaptive_batch(m, n, k, batch) &&
+        handle && alpha && beta && A && B && C && aligned16(A) && aligned16(B) && aligned16(C) &&
+        op_ok(transa) && op_ok(transb) && Atype == CUDA_R_16BF && Btype == Atype && Ctype == Atype &&
+        computeType == CUBLAS_COMPUTE_32F && algo == CUBLAS_GEMM_DEFAULT &&
+        lda == (transa == CUBLAS_OP_N ? m : k) && ldb == (transb == CUBLAS_OP_N ? k : n) &&
+        ldc == m && strideA == m*k && strideB == n*k && strideC == m*n) {
+        const uintptr_t x = (uintptr_t)A, y = (uintptr_t)B, z = (uintptr_t)C;
+        const uintptr_t xe = x + 2*strideA*batch, ye = y + 2*strideB*batch, ze = z + 2*strideC*batch;
+        cublasPointerMode_t pm;
+        cudaStream_t stream = NULL;
+        CUgraph graph = NULL;
+        unsigned long long capture = 0;
+        if (xe > x && ye > y && ze > z && !overlap(x,xe,z,ze) && !overlap(y,ye,z,ze) &&
+            handle_state(handle) && !cb.GetStream(handle,&stream) &&
+            capture_of((CUstream)stream,&capture,&graph) == 0 &&
+            !cb.GetPointerMode(handle,&pm) && pm == CUBLAS_POINTER_MODE_HOST &&
+            *(const float *)alpha == 1.f && *(const float *)beta == 0.f) {
+            for (int64_t i = 0; i < batch; ++i) {
+                cublasStatus_t result = legacy(api,handle,transa,transb,m,n,k,alpha,
+                    (const unsigned short *)A + i*strideA,Atype,lda,strideA,
+                    (const unsigned short *)B + i*strideB,Btype,ldb,strideB,beta,
+                    (unsigned short *)C + i*strideC,Ctype,ldc,strideC,computeType,algo,1);
+                if (result != CUBLAS_STATUS_SUCCESS) return result;
+            }
+            return CUBLAS_STATUS_SUCCESS;
+        }
+    }
     atomic_fetch_add_explicit(&st_calls[api], 1, memory_order_relaxed);
     int reason = R_TYPES, path = PATH_NONE;
     if (Atype != CUDA_R_16BF || Btype != CUDA_R_16BF || (Ctype != CUDA_R_16BF && Ctype != CUDA_R_32F) ||
@@ -2260,6 +2333,10 @@ static cublasStatus_t legacy(int api, cublasHandle_t handle, cublasOperation_t t
                          atomic_load_explicit(&hs->workspace_ok, memory_order_relaxed)};
     path = choose_path(&shape, &reason);
     if (path == PATH_NONE) goto forward;
+    if (cfg.adaptive && path == PATH_TC && Ctype == CUDA_R_32F && k < VF_TC_MIN_K) {
+        reason = R_SHORT_K;
+        goto forward;
+    }
     cudaStream_t stream = NULL;
     Ctx *x = hs->ctx;
     reason = R_CONTEXT;
@@ -2655,6 +2732,10 @@ EXPORT cublasStatus_t vf_bf16_cublasLtMatmul(cublasLtHandle_t handle, cublasLtMa
                          workspaceSizeInBytes >= VF_SEQ_MIN_WORKSPACE};
     path = choose_path(&shape, &reason);
     if (path == PATH_NONE) goto forward;
+    if (cfg.adaptive && path == PATH_TC && ld.type == CUDA_R_32F && k < VF_TC_MIN_K) {
+        reason = R_SHORT_K;
+        goto forward;
+    }
     /* A path would take the call: every other attribute must be at its default (the allowlist). */
     layout_rest(Adesc, &la);
     layout_rest(Bdesc, &lb);
