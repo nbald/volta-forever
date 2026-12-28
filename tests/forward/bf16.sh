@@ -72,7 +72,7 @@ run() {  # run NAME DIR ENV... -- ARGS... : the test program with LD_LIBRARY_PAT
     shift
     log=$out/$name.log
     env -u VF_CUBLAS_BF16_TC -u VF_CUBLAS_BF16_SKINNY -u VF_SAFE -u VF_BF16_CONTROL -u VF_BF16_INJECT -u STUB_CUBLAS_VERSION \
-        -u VF_BF16_TC_MIN_K -u STUB_LAYER_ADD \
+        -u VF_BF16_TC_MIN_K -u STUB_LAYER_ADD -u VF_CUBLAS_BF16_ADAPTIVE -u VF_ADAPTIVE_ROBUST -u VF_ADAPTIVE_VERIFY \
         LD_LIBRARY_PATH="$out/old/lib" "${envs[@]}" "$out/host_test" "$dir" "$@" >"$log" 2>&1
     status=$?
 }
@@ -94,6 +94,12 @@ run all "$out/test" VF_CUBLAS_BF16_TC=1 -- all
 pass all "H1-H7: forwarding with the same arguments, call sequences and chunks, explicit algorithms, bounds, one runtime, the internal GEMM, captured calls, the cuBLASLt allowlist"
 run rule "$out/test" VF_CUBLAS_BF16_TC=1 -- rule
 pass rule "the paths' rule: the path or the reason of each class of (n, m k, k), the tensor-core path from k = 768, TN only, not tall and narrow; a fine-tuning step's products"
+run adaptive "$out/test" VF_CUBLAS_BF16_ADAPTIVE=1 -- adaptive
+pass adaptive "adaptive: BF16 layouts and short FP32 or padded fallback"
+run adaptive-off "$out/test" VF_CUBLAS_BF16_ADAPTIVE=0 -- adaptive
+fails adaptive-off "adaptive disabled" "adaptive: layout 0 0 not served"
+run adaptive-safe "$out/test" VF_CUBLAS_BF16_ADAPTIVE=1 VF_SAFE=1 -- adaptive
+fails adaptive-safe "adaptive suppressed by safe mode" "adaptive: layout 0 0 not served"
 # VF_BF16_TC_MIN_K exists in test builds only (the controls that move the gate): the release runtime, as the
 # generator builds it, does not read it, and its file does not hold the name.
 run release-gate "$out/forward/bf16tc" VF_CUBLAS_BF16_TC=1 VF_BF16_TC_MIN_K=512 -- release-gate

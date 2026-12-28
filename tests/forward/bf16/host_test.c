@@ -1395,6 +1395,22 @@ int main(int argc, char **argv)
         h6_captured();
         h7_lt_allowlist();
         h5_internal_gemm();
+    } else if (!strcmp(mode, "adaptive")) {
+        for (int ta = 0; ta < 2; ++ta)
+            for (int tb = 0; tb < 2; ++tb) {
+                G g = gemm(ta, tb, 512, 256, 512);
+                g.ct = CUDA_R_16BF;
+                take();
+                const cublasStatus_t st = call(&g);
+                take();
+                CHECK(st == 0 && count("gemmex ") == 0 && count("launch vf_bf16_epilogue") == 1,
+                      "adaptive: layout %d %d not served", ta, tb);
+                g.ct = CUDA_R_32F;
+                expect_forwarded("adaptive short fp32", &g, R_SHORT_K);
+                g.ct = CUDA_R_16BF;
+                g.ldc += 1;
+                expect_forwarded("adaptive padded ldc", &g, R_DOMAIN);
+            }
     } else if (!strcmp(mode, "rule")) {
         if (!rt_counters) printf("FAIL  not the test build of the runtime\n"), ++failures;
         tc_rule();

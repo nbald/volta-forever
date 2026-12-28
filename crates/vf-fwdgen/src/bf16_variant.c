@@ -23,7 +23,8 @@ static int runtime_open(void) {
         s = 2;
         Dl_info info;
         char path[4096];
-        if (!switch_set("VF_CUBLAS_BF16_TC") && !switch_set("VF_CUBLAS_BF16_SKINNY")) {
+        if (!switch_set("VF_CUBLAS_BF16_TC") && !switch_set("VF_CUBLAS_BF16_SKINNY") &&
+            !switch_set("VF_CUBLAS_BF16_ADAPTIVE")) {
             // No switch: nothing to load.
         } else if (!dladdr((void *)&runtime_open, &info) || !info.dli_fname) {
             fprintf(stderr, "[volta-forever] %s: cannot find its own file; every function is forwarded to CUDA 12.9\n",

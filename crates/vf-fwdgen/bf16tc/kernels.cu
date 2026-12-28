@@ -225,18 +225,70 @@ static __device__ __forceinline__ void scale_strided(const VfSeg &s, int blk, co
     }
 }
 
+// Strided adaptive operand: a half-warp reads a consecutive 32-byte sector.
+// More CTAs along the short dimension than the 64-vector path; no change to
+// classify(), the round-trip check or the ownership of failed-vector indices.
+static __device__ __forceinline__ void scale16(const VfSeg &s, int blk, const VfScaleArgs &a)
+{
+    __shared__ unsigned scratch[256];
+    __shared__ int exponent[16];
+    const int tid = threadIdx.x, lane = tid & 15, first = tid >> 4;
+    const int v = blk * 16 + lane;
+    unsigned mx = 0;
+    if (v < s.R) {
+#pragma unroll 4
+        for (int l = first; l < a.k; l += 16)
+            mx = umax32(mx, (unsigned)__ldg(s.src + (long long)l * s.lstride + v) & 0x7fffu);
+    }
+    scratch[tid] = mx;
+    __syncthreads();
+    if (tid < 16) {
+        unsigned top = 0;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) top = umax32(top, scratch[16 * j + tid]);
+        int e;
+        const int bad = classify(top, e);
+        exponent[tid] = bad ? VF_BF16_SENT : e;
+    }
+    __syncthreads();
+    const int e = exponent[lane];
+    unsigned failed = (e == VF_BF16_SENT);
+    if (v < s.R) {
+        const float scale = failed ? 1.f : pow2f(15 - e);
+#pragma unroll 4
+        for (int l = first; l < a.kp; l += 16) {
+            unsigned short h = 0;
+            if (l < a.k && e != VF_BF16_SENT)
+                failed |= conv1(__ldg(s.src + (long long)l * s.lstride + v), scale, h);
+            s.dst[(long long)l * s.dlstride + v] = h;
+        }
+    }
+    scratch[tid] = failed;
+    __syncthreads();
+    if (tid < 16 && v < s.R) {
+        unsigned bad = 0;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) bad |= scratch[16 * j + tid];
+        finish(s, v, bad, e);
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(256) vf_bf16_scale(VfScaleArgs a)
 {
     int blk = blockIdx.x;
     if (blk < a.seg[0].nblocks) {
         if (a.seg[0].contig)
             scale_contig(a.seg[0], blk, a);
+        else if (a.seg[0].vec == 2)
+            scale16(a.seg[0], blk, a);
         else
             scale_strided(a.seg[0], blk, a);
     } else {
         blk -= a.seg[0].nblocks;
         if (a.seg[1].contig)
             scale_contig(a.seg[1], blk, a);
+        else if (a.seg[1].vec == 2)
+            scale16(a.seg[1], blk, a);
         else
             scale_strided(a.seg[1], blk, a);
     }
