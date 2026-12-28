@@ -884,6 +884,23 @@ two implementations) is described in `docs/translator.md`.
 
 ## 11. cuBLAS bf16 paths (opt-in)
 
+### Experimental Adaptive policy
+
+The Adaptive switch is independent of the default TC gate. Conversion uses
+the same per-vector exponent selection, exact fp16 round-trip test and failed
+vector lists. A strided block covers 16 vectors, with each half-warp reading
+neighbouring values and a shared-memory reduction over the 16 partial maxima.
+It emits the same sentinel and failed indices; no stale conversion cache.
+For bf16 destination matrices only, partials span up to 4096 terms, padded to
+a multiple of eight for shorter reductions. The epilogue sums partials in
+increasing order before the normal rescale and output rounding. This reduces
+intermediate storage and traffic, but changes accumulation order. Same-sign
+inputs exposed excessive FP32 bias with this grouping, so FP32 output retains
+the original 256-term partials and 768 gate. Robust also retains those partials
+for BF16 and uses the original conversion kernel. Neither is exact emulation.
+Use the independent forward-bf16.sh bf16-adaptive acceptance case in addition
+to (not instead of) verification of fallback elements.
+
 cuBLAS 12.9 computes a bf16 product with fp32 accumulation (`cublasGemmEx`,
 `cublasGemmStridedBatchedEx`, `cublasLtMatmul` with `CUBLAS_COMPUTE_32F`) on a V100 with scalar
 kernels. Two opt-in paths compute some of these calls otherwise (`INSTALL.md`, "The bf16 cuBLAS

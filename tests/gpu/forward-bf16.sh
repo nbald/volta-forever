@@ -97,6 +97,20 @@ done
 # documented exceptions judged from the gate too), at lognpos and advpos at k = 768; the tensor-core path off, as
 # not serving. VF_SAFE=1: no call served by the tensor-core path, every result 12.9's.
 # -fopenmp shortens its host side only.
+if want bf16-adaptive; then
+    if build bf16-accept -fopenmp; then
+        for robust in 0 1; do
+            run bf16-accept "$test_dir" VF_CUBLAS_BF16_TC=0 VF_CUBLAS_BF16_ADAPTIVE=1 VF_CUBLAS_BF16_SKINNY=0 \
+                VF_ADAPTIVE_ROBUST=$robust VF_ACCEPT_GATE=256
+            verdict bf16-accept
+            if ! grep -Eq 'note  [1-9][0-9]* calls served by the tensor-core path at k >= 256 and judged' "$log"; then
+                echo "FAIL  Adaptive acceptance did not judge any calls"
+                failed=1
+            fi
+            cp "$log" "$out/logs/forward-adaptive-$robust.log"
+        done
+    fi
+fi
 if want bf16-accept; then
     if build bf16-accept -fopenmp; then
         run bf16-accept "$test_dir" VF_CUBLAS_BF16_SKINNY=0 VF_ACCEPT_GATE=768 VF_ACCEPT_EXPECT_GATE=1; verdict bf16-accept

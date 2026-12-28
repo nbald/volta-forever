@@ -1,5 +1,10 @@
 # Changes
 
+## Unreleased
+
+- Experimental VF_CUBLAS_BF16_ADAPTIVE selects additional eager BF16 products
+  in the cuBLAS variants. Off by default. VF_SAFE=1 suppresses the new arithmetic.
+
 ## 0.1.7 (2026-12-01)
 
 ### Fixed
