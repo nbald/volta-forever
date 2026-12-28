@@ -38,7 +38,7 @@
 #   VF_JIT_LINEINFO=1
 #                  run-time CUDA compilers keep the PTX of what they build (setup_jit): for a
 #                  program told 8.0 or later (VF_CAPABILITY) that compiles kernels while it runs
-#   VF_CUBLAS_BF16_TC=1, VF_CUBLAS_BF16_SKINNY=1
+#   VF_CUBLAS_BF16_TC=1, VF_CUBLAS_BF16_SKINNY=1, VF_CUBLAS_BF16_ADAPTIVE=1
 #                  libcublas.so.13 and libcublasLt.so.13 are the bf16 cuBLAS variants of
 #                  forward/bf16tc (bf16_select); refused when they are not installed
 #   VF_SAFE=1      (exactly 1) safe mode: the layer and the bf16 cuBLAS variants keep their
@@ -229,7 +229,7 @@ find_cuda12() {
 
 # --- the bf16 cuBLAS variants ------------------------------------------------------
 # forward/bf16tc holds variants of the forwarding libraries of cuBLAS, with the same names, and
-# their runtime library. VF_CUBLAS_BF16_TC and VF_CUBLAS_BF16_SKINNY, which that runtime
+# their runtime library. VF_CUBLAS_BF16_TC, VF_CUBLAS_BF16_SKINNY and VF_CUBLAS_BF16_ADAPTIVE, which that runtime
 # reads, are each 0 or 1 (unset: 0). When either is 1, the two CUDA 13 names
 # libcublas.so.13 and libcublasLt.so.13 go to the variants in place of the forwarding libraries
 # of forward/, both or neither, never one: in the map (build_map) and on the library path, where
@@ -252,9 +252,11 @@ bf16_files="libcublas.so.13 libcublasLt.so.13 libvf_cublas_bf16.so"
 bf16_select() {
     _bf16_said= _bf16_on= _bf16_absent= _bf16_absent_n=0 _bf16_use=0 _bf16_refusal= _bf16_doctor=
     _bf16_sel=selects
-    for _var in VF_CUBLAS_BF16_TC VF_CUBLAS_BF16_SKINNY; do
+    for _var in VF_CUBLAS_BF16_TC VF_CUBLAS_BF16_SKINNY VF_CUBLAS_BF16_ADAPTIVE VF_ADAPTIVE_ROBUST VF_ADAPTIVE_VERIFY; do
         eval "_isset=\${$_var+set} _val=\${$_var-}"
         [ "$_isset" = set ] || continue
+        # Modifiers alone never select a variant, even if explicitly enabled.
+        case $_var:$_val in VF_ADAPTIVE_ROBUST:[01]|VF_ADAPTIVE_VERIFY:[01]) continue ;; esac
         _bf16_said="${_bf16_said:+$_bf16_said and }$_var=$_val"
         case $_val in
             0) ;;
@@ -649,7 +651,7 @@ cmd_env() {
     # above have the variants: a program run in a shell that reads these lines gets those
     # libraries with the switches that their runtime reads.
     if [ "$_bf16_mapped" = 1 ]; then
-        for _var in VF_CUBLAS_BF16_TC VF_CUBLAS_BF16_SKINNY; do
+        for _var in VF_CUBLAS_BF16_TC VF_CUBLAS_BF16_SKINNY VF_CUBLAS_BF16_ADAPTIVE VF_ADAPTIVE_ROBUST VF_ADAPTIVE_VERIFY; do
             eval "_isset=\${$_var+set} _val=\${$_var-}"
             if [ "$_isset" = set ]; then
                 printf 'export %s=%s\n' "$_var" "$(quoted "$_val")"
@@ -999,9 +1001,9 @@ cmd_doctor() {
     if [ "$_bf16_absent_n" = 0 ]; then
         echo "ok    bf16 cuBLAS variants in $bf16_dir (libcublas.so.13, libcublasLt.so.13, libvf_cublas_bf16.so)"
     elif [ "$_bf16_absent_n" = 3 ]; then
-        echo "NOTICE no bf16 cuBLAS variants in $bf16_dir: VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 are refused"
+        echo "NOTICE no bf16 cuBLAS variants in $bf16_dir: VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 are refused; so is VF_CUBLAS_BF16_ADAPTIVE=1"
     else
-        echo "NOTICE bf16 cuBLAS variants incomplete in $bf16_dir, missing:$_bf16_absent (VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 are refused)"
+        echo "NOTICE bf16 cuBLAS variants incomplete in $bf16_dir, missing:$_bf16_absent (VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 are refused; so is VF_CUBLAS_BF16_ADAPTIVE=1)"
     fi
     if [ -n "$_bf16_doctor" ]; then
         echo "$_bf16_doctor"
@@ -1082,13 +1084,13 @@ cmd_doctor() {
     [ -n "${VF_TRITON_TC+set}" ] || _py_how="VF_TRITON_TC unset, by default $_py_doc"
     if safe_mode; then
         _safe_off=
-        for _var in VF_BF16_TC_GROUPS VF_BF16_TC_TILES VF_BF16_COLUMN VF_BF16_ROW VF_TRANSLATE VF_PAIRS VF_CUBLAS_BF16_TC; do
+        for _var in VF_BF16_TC_GROUPS VF_BF16_TC_TILES VF_BF16_COLUMN VF_BF16_ROW VF_TRANSLATE VF_PAIRS VF_CUBLAS_BF16_TC VF_CUBLAS_BF16_ADAPTIVE; do
             eval "_val=\${$_var-}"
             case $_var=$_val in
                 VF_PAIRS=0) ;;
                 VF_PAIRS=*) _safe_off="${_safe_off:+$_safe_off, }VF_PAIRS in machine code" ;;
                 VF_BF16_TC_GROUPS=1 | VF_BF16_TC_TILES=1 | VF_BF16_COLUMN=tree | VF_BF16_ROW=tree | \
-                    VF_TRANSLATE=first | VF_TRANSLATE=force | VF_CUBLAS_BF16_TC=1)
+                    VF_TRANSLATE=first | VF_TRANSLATE=force | VF_CUBLAS_BF16_TC=1 | VF_CUBLAS_BF16_ADAPTIVE=1)
                     _safe_off="${_safe_off:+$_safe_off, }$_var=$_val" ;;
             esac
         done
@@ -1293,7 +1295,7 @@ Environment:
                  -lineinfo, CuTe DSL CUTE_DSL_LINEINFO=1), which the layer compiles for
                  the V100: for a program told 8.0 or later (VF_CAPABILITY) that compiles
                  kernels while it runs. Not for a build with -G (see INSTALL.md)
-  VF_CUBLAS_BF16_TC=1, VF_CUBLAS_BF16_SKINNY=1
+  VF_CUBLAS_BF16_TC=1, VF_CUBLAS_BF16_SKINNY=1, VF_CUBLAS_BF16_ADAPTIVE=1
                  libcublas.so.13 and libcublasLt.so.13 are the bf16 cuBLAS variants of
                  forward/bf16tc; refused when they are not installed (0 or 1; unset: 0)
   VF_SAFE=1      safe mode (exactly 1): the layer and the bf16 cuBLAS variants keep their
