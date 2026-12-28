@@ -2103,6 +2103,15 @@ static cublasStatus_t run_tc(const Call *c, int *reason)
                 s1->vec = p.b_contig && (uintptr_t)c->B % 16 == 0 && c->ldb % 8 == 0;
                 s1->nblocks = p.b_contig ? (nc + 7) / 8 : (nc + 63) / 64;
             }
+            if (cfg.adaptive && !cfg.robust) {
+                for (int i = 0; i < 2; ++i) {
+                    VfSeg *seg = &sa.seg[i];
+                    if (seg->R && !seg->contig) {
+                        seg->vec = 2;
+                        seg->nblocks = (seg->R + 15) / 16;
+                    }
+                }
+            }
             sa.k = c->k;
             sa.kp = (int)p.kp;
             r = INJECT("scale") ? CUDA_ERROR_LAUNCH_FAILED
